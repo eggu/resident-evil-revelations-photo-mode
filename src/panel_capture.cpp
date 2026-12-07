@@ -122,7 +122,7 @@ void queue_frame(const photo::TileLayout &tileLayout, unsigned index, unsigned s
     jitterTile.store(index | samples << 8);
     jitterSample.store(sample);
     jitterCode.store(1u << 28);
-    captureWarmup = warmup;
+    captureWarmup = warmup + kEngineSettle;
 }
 
 // The unshifted native frame (identity and bloom probes).
@@ -415,7 +415,7 @@ void lens_capture_frame(IDirect3DDevice9 *device, const State &state) {
     if (++gpuSample < sessionSamples) {
         jitterSample.store(gpuSample);
         jitterHits.store(0);
-        captureWarmup = 1;
+        captureWarmup = 1 + kEngineSettle;
         return;
     }
     photo::Image image;
@@ -524,7 +524,7 @@ void capture_tile_frame(photo::Image &image) {
             tiles->raw(image, captureDirectory, L"warmup-early");
             probeFrame = std::move(image);
             probe = Probe::Settled;
-            captureWarmup = 2;
+            captureWarmup = 2 + kEngineSettle;
             break;
         case Probe::Settled:
             report_region_comparison("Warmup early vs settled (native blur)", probeFrame, image, tiles->settings, tiles->layout, 0);
@@ -733,7 +733,7 @@ void before_present(IDirect3DDevice9 *device) {
             currentShot = request;
             // Let the renderer retire the command buffer queued before the HUD was hidden (and, after
             // the lens preview, the unshifted frame and motion blur settle).
-            captureWarmup = photo::arm_warmup(previewInterrupted);
+            captureWarmup = photo::arm_warmup(previewInterrupted) + kEngineSettle;
             stageArm = GetTickCount64();
             stageTiles = stageEncode = 0;
             captureHidesHud.store(!photo::capture_draws_hud(state.hudHidden, request != Shot::Png)); // focus probes and quality renders run without it

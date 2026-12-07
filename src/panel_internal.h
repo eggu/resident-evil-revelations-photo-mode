@@ -61,6 +61,9 @@ inline unsigned hudDelay;
 inline bool screenEffectsHeld{};
 inline photo::FrameDifference captureNoise{};   // the frozen scene's own two-frame difference
 inline std::atomic<bool> holdPose{};
+// RE Revelations: frames beyond RE5's warmup before a photo frame is read. The projection getter and the filter
+// writes act at the game's camera tick; 0.1 proved "getter applied + 2 presented frames" in game.
+constexpr unsigned kEngineSettle = 2;
 enum class Shot { None, Png, Stability, Quality, Focus };
 inline Shot requestedShot{}, currentShot{};
 inline unsigned captureWarmup;

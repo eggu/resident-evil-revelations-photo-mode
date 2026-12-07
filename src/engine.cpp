@@ -127,6 +127,16 @@ void scan() {
         }
     });
     for (unsigned i = 0; i < 2; ++i) actors[i].store(found[i]);
+    // One line whenever what the scan finds changes: tells from one session whether characters and filters are reachable.
+    static unsigned last = ~0u;
+    const unsigned summary = (found[0] ? 1u : 0u) | (found[1] ? 2u : 0u) | f.tones << 2 | f.blooms << 5 | f.dofs << 8 | f.count << 11;
+    if (summary != last) {
+        last = summary;
+        char line[160];
+        snprintf(line, sizeof line, "Units: self %s, partner %s, tone %u, bloom %u, DOF %u (drawn %u), filters %u",
+                 found[0] ? "found" : "none", found[1] ? "found" : "none", f.tones, f.blooms, f.dofs, f.dofDrawn, f.count);
+        panel::log_line(line);
+    }
     AcquireSRWLockExclusive(&scanLock);
     scanned = f;
     ReleaseSRWLockExclusive(&scanLock);

@@ -105,7 +105,7 @@ static void load_settings() {
 }
 static photo::TileSettings read_capture_settings() {
     photo::TileSettings s;
-    s.grid = unsigned(read_int("Capture", "Grid", int(s.grid), 1, 3));
+    s.grid = unsigned(read_int("Capture", "Grid", 1, 1, 3)); // screen resolution unless chosen: a plain photo needs no freeze
     s.samples = unsigned(read_int("Capture", "Samples", int(s.samples), 1, 8));
     if (s.samples != 1 && s.samples != 4 && s.samples != 8) s.samples = 1;
     s.downsample = read_int("Capture", "Downsample", 0, 0, 1) != 0;
@@ -459,6 +459,12 @@ static photo::Unavailable freeze_reason(bool gameplay, bool online) {
     return online ? photo::Unavailable::SoloOnly : photo::Unavailable::None;
 }
 
+// What the unit render call skips; again right after the panel's Present work, which starts and ends photos.
+static void publish_hidden() {
+    engine::set_hidden({selfHidden.load(), selfWeaponHidden.load(), partnerHidden.load(), partnerWeaponHidden.load(),
+                        hudHidden.load() || panel::suppress_capture_hud(), panel::capture_skips_motion_blur()});
+}
+
 static void frame_update() {
     gameKeys.next_frame();
     apply_pending_settings();
@@ -525,8 +531,7 @@ static void frame_update() {
     }
     if (!controlsAvailable || !photo_feature_active()) clear_character_hiding(controlsAvailable ? "photo features off" : "gameplay ended");
     update_camera(gameplay, focus);
-    engine::set_hidden({selfHidden.load(), selfWeaponHidden.load(), partnerHidden.load(), partnerWeaponHidden.load(),
-                        hudHidden.load() || panel::suppress_capture_hud(), panel::capture_skips_motion_blur()});
+    publish_hidden();
     AcquireSRWLockExclusive(&panelLock);
     panelState = {settings, activeCamera ? camera.fov : settings.initialFov,
                   activeCamera ? photo::zoom_ratio(camera.referenceFov, camera.fov) : 1.0f, view.load(), frozen, hudHidden.load(),
@@ -874,6 +879,7 @@ static bool replace_slot(void **slot, void *expected, void *next) {
     return okay;
 }
 static bool calling, deviceReady;
+static wchar_t captureFolder[MAX_PATH];
 static HRESULT WINAPI present(IDirect3DDevice9 *device, const RECT *src, const RECT *dst, HWND window, const RGNDATA *dirty) {
     if (calling) return call(innerNext, device, src, dst, window, dirty); // reached again through the later mod
     calling = true;
@@ -885,9 +891,12 @@ static HRESULT WINAPI present(IDirect3DDevice9 *device, const RECT *src, const R
         log(replace_slot(&table[16], (void *)originalReset, (void *)reset) ? "D3D9 Reset chained" : "D3D9 Reset chain failed");
         log(install_input() ? "DirectInput capture ready" : "DirectInput capture unavailable");
         log(install_pad() ? "XInput pad hook ready" : "XInput pad hook unavailable");
+        // The Pictures folder lookup calls the shell: here, not under the loader lock of DllMain.
+        panel::configure_capture(keys[photo::key_index("Capture")], captureFolder, read_capture_settings(), read_layout());
     }
     frame_update();
     panel::present_frame(device);
+    publish_hidden();
     const HRESULT hr = call(outerNext ? outerNext : innerNext, device, src, dst, window, dirty);
     calling = false;
     return hr;
@@ -935,9 +944,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     panel::configure_dof(read_dof());
     char folder[MAX_PATH];
     GetPrivateProfileStringA("Capture", "Directory", "", folder, sizeof folder, iniPath);
-    wchar_t wide[MAX_PATH];
-    if (!MultiByteToWideChar(CP_UTF8, 0, folder, -1, wide, MAX_PATH)) wide[0] = 0;
-    panel::configure_capture(keys[photo::key_index("Capture")], wide, read_capture_settings(), read_layout());
+    if (!MultiByteToWideChar(CP_UTF8, 0, folder, -1, captureFolder, MAX_PATH)) captureFolder[0] = 0;
     if (!install_present()) return log("Unsupported build or Present site conflict; disabled"), TRUE;
     log("Present hook ready");
     if (MH_Initialize() != MH_OK) return log("MinHook unavailable; engine features and input capture disabled"), TRUE;
