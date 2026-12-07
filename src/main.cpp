@@ -23,7 +23,7 @@
 #include "ui.h"
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
-extern const char *const kVersion = "RERev Photo Mode 0.1.0";
+extern const char *const kVersion = "RERev Photo Mode 0.1.1";
 static char logPath[MAX_PATH];
 
 namespace panel {

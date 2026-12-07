@@ -8,8 +8,7 @@
 // Freeze: sMain (*0x11e0534) +0x64 is the engine pause byte; with +0x60 (step count) zero it stops every sUnit move
 //   line (0x9b4a50, 0x9b5070) while drawing continues. Only the engine's own capture tool sets it in retail code.
 // HUD: the sUnit draw pass (0x9b4760) queues {unit, 0x4b7360}; 0x4b7360 is `mov eax,[ecx]; jmp [eax+0x2c]`, the
-//   unit render call. While the HUD is hidden it returns at once for uGUI (DTI 0x11e1ee0) and
-//   uCockpitManagerMain (0x11819e8) units.
+//   unit render call. While the HUD is hidden it returns at once for the screen UI classes in kHudDtis.
 #include <windows.h>
 #include <atomic>
 #include <cstdio>
@@ -28,7 +27,22 @@ constexpr uintptr_t kImageBegin = 0x401000, kImageEnd = 0x400000 + 0xe1a000;
 constexpr uintptr_t kCameraSystem = 0x11e00b8, kViewportIndex = 0x116c3e4, kMain = 0x11e0534;
 constexpr uintptr_t kCameraTick = 0x9ae590, kCameraVtable = 0x10c2a14, kLookAt = 0x8f1f60, kUnitRender = 0x4b7360;
 constexpr uintptr_t kGameSystem = 0x1169108, kNetSystem = 0x1169398, kSessionOwner = 0x11e0510, kSessionActive = 0x881cf0;
-constexpr uintptr_t kGuiDti = 0x11e1ee0, kCockpitDti = 0x11819e8;
+// Screen UI drawn through the unit render call: uGUI and its 90 subclasses, the cockpit manager, and the
+// minimap and button prompts, which are plain cUnit classes (uMiniMapManager, uMapIcon, uMapModel drawn through
+// uMapScreenSpace, the world map model, the key item viewer, action icons and the mouse cursor).
+constexpr uintptr_t kHudDtis[] = {
+    0x11e1ee0,  // uGUI
+    0x11819e8,  // uCockpitManagerMain
+    0x1181c78,  // uMiniMapManager
+    0x1181c4c,  // uMapIcon
+    0x1185494,  // uMapModel
+    0x11854b4,  // uMapScreenSpace
+    0x11854e0,  // uWorldMapModel
+    0x1185474,  // uKeyItemScreenSpace
+    0x11696a0,  // uActionIcon (2D and 3D button prompts)
+    0x1169658,  // sActionCommand::uIconDrawer
+    0x11e229c,  // uMouseCursor
+};
 
 struct GetterPair {
     const char *name;
@@ -204,7 +218,10 @@ extern "C" {
 volatile LONG rerev_photo_hide_hud;
 bool rerev_photo_is_hud(const void *unit) {
     const uintptr_t type = dti_of(unit);
-    return type && (derives(type, kGuiDti) || derives(type, kCockpitDti));
+    if (!type) return false;
+    for (uintptr_t base : kHudDtis)
+        if (derives(type, base)) return true;
+    return false;
 }
 }
 // Replaces 0x4b7360 (`mov eax,[ecx]; jmp [eax+0x2c]`); render slots take one argument (ret 4, 0xba0914).
