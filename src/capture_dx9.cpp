@@ -91,6 +91,18 @@ std::wstring capture_folder(const wchar_t *configured) {
         DWORD len = ExpandEnvironmentStringsW(configured, expanded, std::size(expanded));
         return len && len <= std::size(expanded) ? expanded : configured;
     }
+    // Under Wine the prefix's Pictures folder may be a plain folder inside the prefix rather than a link to the
+    // host's; Wine names the host home folder in WINEHOMEDIR (\??\Z:\Users\name), so photos go to its Pictures.
+    wchar_t home[MAX_PATH];
+    const DWORD homeLength = GetEnvironmentVariableW(L"WINEHOMEDIR", home, MAX_PATH);
+    if (homeLength && homeLength < MAX_PATH) {
+        std::wstring pictures = home;
+        if (pictures.rfind(L"\\??\\", 0) == 0) pictures.erase(0, 4);
+        pictures += L"\\Pictures";
+        const DWORD attributes = GetFileAttributesW(pictures.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY))
+            return pictures + L"\\RE Revelations Photo Mode";
+    }
     PWSTR pictures = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Pictures, KF_FLAG_DONT_VERIFY, nullptr, &pictures))) {
         std::wstring path = pictures;
