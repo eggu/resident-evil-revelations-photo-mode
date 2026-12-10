@@ -26,7 +26,7 @@
 #include "panel_internal.h"
 #include "perf.h"
 
-extern const char *const kVersion = "0.3.0";
+extern const char *const kVersion = "1.0.0";
 static char iniPath[MAX_PATH], logPath[MAX_PATH];
 static std::atomic<bool> verboseLog{};
 
