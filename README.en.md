@@ -30,10 +30,10 @@ Press **F5** in game to open or close the panel. While the mouse is over the pan
 
 Basic shooting:
 
-1. Press **F2** to freeze the world. The HUD is hidden while the world is frozen. **F3** hides or shows the HUD on its own.
-2. Press **F10** for the free camera. W/A/S/D move, Z/X rise and fall, Q/E roll, R/F change the field of view, the mouse turns the view, and holding Shift moves faster. With the panel open, hold the right mouse button over the game to turn the view. **F4** keeps the current framing as a fixed camera.
+1. Press **Insert** to freeze the world. The HUD is hidden while the world is frozen. **Delete** hides or shows the HUD on its own.
+2. Press **[** for the free camera. W/A/S/D move, Z/X rise and fall, Q/E roll, R/F change the field of view, the mouse turns the view, and holding Shift moves faster. With the panel open, hold the right mouse button over the game to turn the view. **]** keeps the current framing as a fixed camera.
 3. On the **Shoot** tab, choose the frame and composition guides, character hiding and position, depth of field, colour grading and output size.
-4. Press **G** (or the **Take photo** button) to save a photo. Hold **B** to hide the panel and guides and preview the shot.
+4. Press **V** (or the **Take photo** button) to save a photo. Hold **B** to hide the panel and guides and preview the shot.
 
 Photos are saved as PNG files in `Pictures\RE Revelations Photo Mode`. **Open photo folder** under the shutter opens it.
 
@@ -41,11 +41,11 @@ Other keys:
 
 | Key | Action |
 |---|---|
-| F9 / Shift+F9 | Hide my character / the partner |
+| Home / End | Hide my character / the partner |
 | / | Save the current camera to a slot |
 | . / , | Next / previous saved camera |
-| Home | Reset the camera |
-| ` / Shift+` | Switch camera / return to the game camera |
+| \\ | Reset the camera |
+| ; / ' | Switch camera / return to the game camera |
 
 An Xbox (XInput) controller uses the buttons alone in the free camera and Back + the same buttons in the game and fixed cameras. **A** takes a photo, **RB** (hold) previews, **X** freezes the world, **Y** switches between the free and fixed camera, **B** returns to the game camera and **R3** resets the camera. Hold **LB** for the less common actions: d-pad down/up for the next/previous saved camera, L3 to save a camera, Y for the HUD, X / B to hide me / the partner, R3 for the panel, RT for the tab and LT to fold the panel. In the free camera the sticks move and look, the d-pad rises, falls and rolls, RT/LT zoom and L3 moves faster.
 
@@ -62,7 +62,7 @@ An Xbox (XInput) controller uses the buttons alone in the free camera and Back +
 
 Keys, camera speeds and the save folder are in `scripts\RERev.PhotoMode.ini`. Edit it while the game is closed.
 
-- `[Keys]`: every keyboard key. Use a letter, a digit, `F1`–`F24`, `SHIFT`, `HOME`, `END`, `PAGEUP`, `PAGEDOWN`, `INSERT`, `ENTER`, `` ` ``, `[`, `]`, `,`, `.`, `/` or a Windows virtual-key number. `SHIFT+` in front of a key means it needs Shift too (for example `SHIFT+F5`). Controller buttons cannot be changed.
+- `[Keys]`: every keyboard key. Use a letter, a digit, `F1`–`F24`, `SHIFT`, `HOME`, `END`, `PAGEUP`, `PAGEDOWN`, `INSERT`, `ENTER`, `DELETE`, `` ` ``, `[`, `]`, `\`, `SEMICOLON` (;), `QUOTE` ('), `,`, `.`, `/` or a Windows virtual-key number. `SHIFT+` in front of a key means it needs Shift too (for example `SHIFT+F5`). Controller buttons cannot be changed.
 - `Directory` in `[Capture]`: another folder for photos. Empty uses `Pictures\RE Revelations Photo Mode`; `%USERPROFILE%` works.
 - `Language` in `[UI]`: `en` or `ko`. Without it the Windows display language is used. `AutoFreeze=1` / `AutoFreeCamera=1` freeze the world / start the free camera when the panel opens.
 

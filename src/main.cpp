@@ -26,7 +26,7 @@
 #include "panel_internal.h"
 #include "perf.h"
 
-extern const char *const kVersion = "1.0.0";
+extern const char *const kVersion = "1.0.1";
 static char iniPath[MAX_PATH], logPath[MAX_PATH];
 static std::atomic<bool> verboseLog{};
 
@@ -488,7 +488,9 @@ static photo::Unavailable freeze_reason(bool gameplay, bool online) {
 // What the unit render call skips; again right after the panel's Present work, which starts and ends photos.
 static void publish_hidden() {
     engine::set_hidden({selfHidden.load(), selfWeaponHidden.load(), partnerHidden.load(), partnerWeaponHidden.load(),
-                        hudHidden.load() || panel::suppress_capture_hud(), panel::capture_skips_motion_blur()});
+                        hudHidden.load() || panel::suppress_capture_hud(),
+                        // No motion blur in any photo: the free / fixed camera or the frozen world, and every render of a capture.
+                        view.load() != photo::View::Native || frozen || panel::capture_skips_motion_blur()});
 }
 
 static void frame_update() {

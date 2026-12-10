@@ -14,34 +14,41 @@ constexpr int keyShift = 0x100; // Shift+key chord
 enum class KeyContext { FreeCameraOnly, AnyCamera };
 struct KeyDefault { const char *ini; int key; KeyContext context; };
 namespace vk {
-constexpr int shift = 0x10, pageUp = 0x21, pageDown = 0x22, end = 0x23, home = 0x24, insert = 0x2d, enter = 0x0d,
-              backquote = 0xc0, f1 = 0x70, comma = 0xbc, period = 0xbe, leftBracket = 0xdb, rightBracket = 0xdd, slash = 0xbf;
+constexpr int shift = 0x10, pageUp = 0x21, pageDown = 0x22, end = 0x23, home = 0x24, insert = 0x2d, del = 0x2e,
+              enter = 0x0d, backquote = 0xc0, f1 = 0x70, comma = 0xbc, period = 0xbe, leftBracket = 0xdb,
+              rightBracket = 0xdd, slash = 0xbf, semicolon = 0xba, quote = 0xde, backslash = 0xdc;
 constexpr int f(int n) { return f1 + n - 1; }
 }
 constexpr KeyContext anyCamera = KeyContext::AnyCamera, freeOnly = KeyContext::FreeCameraOnly;
 constexpr KeyDefault keyDefaults[] = {
-    {"FreeCamera", vk::f(10), anyCamera}, {"WorldFreeze", vk::f(2), anyCamera}, {"HideHUD", vk::f(3), anyCamera},
-    {"FixedCamera", vk::f(4), anyCamera},
+    // Only the panel uses function keys (the game has F1-F8, other mods F6-F8). Every camera key is in the
+    // [ ] \ ; ' , . / block; the scene keys are pairs in the Insert-Delete and Home-End columns.
+    {"FreeCamera", vk::leftBracket, anyCamera}, {"WorldFreeze", vk::insert, anyCamera},
+    {"HideHUD", vk::del, anyCamera}, {"FixedCamera", vk::rightBracket, anyCamera},
     {"Forward", 'W', freeOnly}, {"Back", 'S', freeOnly}, {"Left", 'A', freeOnly}, {"Right", 'D', freeOnly},
     {"Up", 'Z', freeOnly}, {"Down", 'X', freeOnly}, {"RollLeft", 'Q', freeOnly}, {"RollRight", 'E', freeOnly},
     {"Fast", vk::shift, freeOnly}, {"WiderFOV", 'R', freeOnly}, {"NarrowerFOV", 'F', freeOnly},
-    {"ResetCamera", vk::home, anyCamera}, {"Panel", vk::f(5), anyCamera},
-    {"CameraCycle", vk::backquote, anyCamera}, {"CameraRelease", vk::backquote | keyShift, anyCamera},
-    // Frequent photo keys sit beside WASD (G, B). Previous / next pairs are two adjacent keys: saved cameras , .
-    // (tabs PageUp / PageDown). RE Revelations' own keyboard table is not known; every key can be changed in the INI.
-    {"Capture", 'G', anyCamera}, {"NextTab", vk::pageDown, anyCamera}, {"PreviousTab", vk::pageUp, anyCamera},
+    {"ResetCamera", vk::backslash, anyCamera}, {"Panel", vk::f(5), anyCamera},
+    {"CameraCycle", vk::semicolon, anyCamera}, {"CameraRelease", vk::quote, anyCamera},
+    // The photo keys sit beside WASD (V, B; the game throws a grenade with G). Previous / next pairs are two
+    // adjacent keys: saved cameras , . (tabs PageUp / PageDown). Every key can be changed in the INI.
+    {"Capture", 'V', anyCamera}, {"NextTab", vk::pageDown, anyCamera}, {"PreviousTab", vk::pageUp, anyCamera},
     {"Preview", 'B', anyCamera}, {"CollapsePanel", vk::f(5) | keyShift, anyCamera},
     {"CameraNext", vk::period, anyCamera}, {"CameraPrevious", vk::comma, anyCamera},
-    {"HideSelf", vk::f(9), anyCamera}, {"HidePartner", vk::f(9) | keyShift, anyCamera},
+    {"HideSelf", vk::home, anyCamera}, {"HidePartner", vk::end, anyCamera},
     // Saves the camera into the selected slot, next to the , . that step through the saved cameras.
     {"CameraSave", vk::slash, anyCamera},
 };
 constexpr size_t keyCount = sizeof keyDefaults / sizeof keyDefaults[0];
 // Written to [Keys] with the defaults; an older (or missing) layout resets the whole section once.
-constexpr char keyLayout[] = "rerev-0.2.0";
+constexpr char keyLayout[] = "rerev-1.0.1b";
 
 // The other RERev mods' panel keys (Battle Buddy F6, Intel Map F7), F8 and the macOS-reserved F11/F12.
 constexpr int reservedKeys[] = {vk::f(6), vk::f(7), vk::f(8), vk::f(11), vk::f(12)};
+// RE Revelations' default keyboard (rerev.exe: assignments 0x108e7b0 into the key table 0x108e748). The game tests
+// the key alone, so Shift+ does not make a key free.
+constexpr int gameKeys[] = {'W', 'S', 'A', 'D', vk::shift, ' ', 'R', 'G', 'C', 0x09, 'F', 'Q', 'E', '1', '2', '3', '4',
+                            vk::f(1), vk::f(2), vk::f(3), vk::f(4), vk::f(5), vk::f(6), vk::f(7), vk::f(8)};
 
 constexpr bool same_name(const char *a, const char *b) {
     while (*a && *a == *b) ++a, ++b;
@@ -91,7 +98,9 @@ inline bool same(const char *a, const char *b) {
 constexpr struct { const char *name; int key; } named[] = {
     {"SHIFT", vk::shift}, {"HOME", vk::home}, {"END", vk::end}, {"PAGEUP", vk::pageUp}, {"PAGEDOWN", vk::pageDown},
     {"INSERT", vk::insert}, {"ENTER", vk::enter}, {"`", vk::backquote}, {"BACKQUOTE", vk::backquote},
-    {"[", vk::leftBracket}, {"]", vk::rightBracket}, {",", vk::comma}, {".", vk::period}, {"/", vk::slash}};
+    {"[", vk::leftBracket}, {"]", vk::rightBracket}, {",", vk::comma}, {".", vk::period}, {"/", vk::slash}, {"\\", vk::backslash},
+    // ; and ' are written as words: GetPrivateProfileString may read them as a comment or a quote.
+    {"SEMICOLON", vk::semicolon}, {";", vk::semicolon}, {"QUOTE", vk::quote}, {"'", vk::quote}, {"DELETE", vk::del}};
 }
 
 // "G", "F5", "SHIFT+F9", "`", "PAGEDOWN", "0x2D" ... -> key code (with keyShift), or 0 when invalid.

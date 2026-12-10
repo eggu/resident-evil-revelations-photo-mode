@@ -199,6 +199,9 @@ inline const char *key_name(int key) {
     if (key == VK_OEM_COMMA) return ",";
     if (key == VK_OEM_PERIOD) return ".";
     if (key == VK_OEM_2) return "/";
+    if (key == VK_OEM_1) return ";";
+    if (key == VK_OEM_7) return "'";
+    if (key == VK_OEM_5) return "\\";
     if (key >= VK_F1 && key <= VK_F24) snprintf(out, 16, "F%d", key - VK_F1 + 1);
     else if ((key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9')) snprintf(out, 16, "%c", key);
     else if (key == VK_PRIOR) return "PageUp";
@@ -206,6 +209,7 @@ inline const char *key_name(int key) {
     else if (key == VK_HOME) return "Home";
     else if (key == VK_END) return "End";
     else if (key == VK_INSERT) return "Insert";
+    else if (key == VK_DELETE) return "Delete";
     else if (key == VK_RETURN) return "Enter";
     else if (key == VK_SHIFT) return "Shift";
     else snprintf(out, 16, "0x%02X", key);

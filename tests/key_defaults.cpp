@@ -42,11 +42,20 @@ int main() {
     check(binding_down(f5, true, false, true) && !binding_down(f5, true, true, true) &&
           binding_down(f5 | keyShift, true, true, true) && !binding_down(f5 | keyShift, true, false, true),
           "Shift+F5 folds without also closing the panel; F5 alone opens it");
+    for (const auto &k : keyDefaults) {
+        const int base = k.key & 0xff;
+        check(base < vk::f1 || base >= vk::f1 + 24 || base == f5, "only the panel uses function keys");
+        if (k.context == KeyContext::AnyCamera && base != f5)
+            for (int game : gameKeys) check(base != game, "keys that reach the game avoid its default keys");
+    }
     check(binding_down('G', true, true, false), "a key without a Shift variant still works while Shift (fast) is held");
     check(codes[key_index("CameraPrevious")] == vk::comma && codes[key_index("CameraNext")] == vk::period &&
           parse_key("[") == vk::leftBracket && parse_key(".") == vk::period && codes[key_index("CameraSave")] == vk::slash,
           "previous / next pairs are adjacent keys (, .), read from the ini as typed");
     for (const char *pair : {"CameraNext", "CameraPrevious", "NextTab", "PreviousTab"})
         check(!(codes[key_index(pair)] & keyShift), "no previous / next pair uses Shift");
+    check(parse_key("SEMICOLON") == vk::semicolon && parse_key(";") == vk::semicolon && parse_key("'") == vk::quote &&
+          parse_key("\\") == vk::backslash && parse_key("delete") == vk::del,
+          "the camera block keys and Delete read back from the ini");
     check(key_index("Nope") == keyCount && key_index("Capture") < keyCount, "key names resolve to their index");
 }
