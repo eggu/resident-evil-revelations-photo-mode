@@ -29,6 +29,9 @@ public:
     // When set, a rejected seam ends with result E_PENDING instead of the fallback PNG, so the same
     // capture can run the seam lab and render the tiles again with a correction.
     std::atomic<bool> retryOnSeam{};
+    std::atomic<bool> leftRightSeam{};    // the rejected seams include a left-right one
+    std::atomic<unsigned> worstSeam{};    // tiles a | b << 8 of the worst visible seam (the pair the seam lab measures)
+    std::atomic<bool> lensSamples{};      // the tiles are lens-sample averages (their own step limit, no seam retry)
     // Vignette, grain and the glow, applied once per output row over the whole photo.
     Grade effects{};
     GlowFields glow;                      // from the native reference frame when the encode starts

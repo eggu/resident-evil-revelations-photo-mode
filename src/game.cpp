@@ -16,6 +16,7 @@
 #include <cstring>
 #include "MinHook.h"
 #include "engine.h"
+#include "perf.h"
 #include "game.h"
 #include "panel.h"
 #include "view_math.h"
@@ -153,7 +154,10 @@ void __fastcall camera_tick(void *cameras, void *) {
     const bool isOnline = online();
     onlineNow.store(isOnline);
     apply_freeze(camera && !isOnline);
-    engine::game_tick(); // characters and filters, on the game thread
+    {
+        PERF_SCOPE(perf::parts.pose); // "game_tick" in the perf line
+        engine::game_tick(frozenHeld.load(), frozenHeld.load() || overrideOn.load() || panel::panel_open() || panel::capture_screen_active()); // characters, filters and placement, on the game thread
+    }
     originalTick(cameras);
     // While the engine is paused 0x9ae590 keeps the previous view (0x9ae696); motion blur would read the photo
     // camera's moves as motion, so the previous view follows the current one.
@@ -163,7 +167,10 @@ void __fastcall camera_tick(void *cameras, void *) {
 // ---- Unit render ----
 extern "C" {
 volatile LONG rerev_photo_render_skips;
-bool rerev_photo_skip_unit(const void *unit) { return engine::skip_unit(unit); }
+bool rerev_photo_skip_unit(const void *unit) {
+    PERF_SCOPE(perf::parts.renderUnits); // "render_skip"
+    return engine::skip_unit(unit);
+}
 }
 // Replaces 0x4b7360 (`mov eax,[ecx]; jmp [eax+0x2c]`); render slots take one argument (ret 4, 0xba0914).
 __asm__(R"(
@@ -187,6 +194,7 @@ _rerev_photo_unit_render:
     jmp *0x2c(%eax)
 )");
 extern "C" void rerev_photo_unit_render();
+
 
 bool patch_jump(uintptr_t site, const void *destination) {
     BYTE patch[5] = {0xe9};
@@ -224,6 +232,7 @@ void install() {
     panel::log_line(cameraHooks ? "Camera getter hooks ready" : "Camera getter sites differ; photo camera disabled");
     panel::log_line(renderHook ? "Unit render hook ready" : "Unit render site differs; HUD and character hiding disabled");
 }
+
 
 Status status() {
     return {cameraHooks, tickHook, renderHook, gameplayNow.load(), onlineNow.load(), frozenHeld.load(), overrideOn.load(),
@@ -266,6 +275,14 @@ void set_override(bool on) {
         shared.photoValid = false;
         ReleaseSRWLockExclusive(&lock);
     }
+}
+
+bool rendered_view(float *out) {
+    AcquireSRWLockShared(&lock);
+    const bool photo = overrideOn.load() && shared.photoValid, have = photo || shared.haveView;
+    if (have) memcpy(out, photo ? shared.photoView : shared.gameView, sizeof shared.gameView);
+    ReleaseSRWLockShared(&lock);
+    return have;
 }
 
 void set_pose(const photo::Pose &pose) {

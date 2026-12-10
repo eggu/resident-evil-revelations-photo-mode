@@ -26,6 +26,8 @@ void request_freeze(bool on);
 bool game_pose(photo::Pose &out);
 // The photo camera pose drives the main viewport while the override is on (render thread).
 void set_override(bool on);
+// The view matrix the main viewport renders with this frame (the photo camera's while the override is on).
+bool rendered_view(float *out);
 void set_pose(const photo::Pose &pose);
 
 // The unit render call (0x4b7360) asks engine::skip_unit for every unit while any skip is wanted.

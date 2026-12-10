@@ -12,7 +12,25 @@ LensPlan lens_plan(unsigned width) {
     const float p00 = cameraP00.load() ? cameraP00.load() : 1.f;
     const float radius = photo::lens_radius(p00, dof.fNumber, dof.boost);
     const float coc = photo::coc_pixels(radius, p00, width, dof.focus, 0);
-    return {photo::focal_length_35mm(p00), radius, coc, photo::lens_samples_for(coc)};
+    return {photo::focal_length_35mm(p00), radius, coc,
+            std::min(photo::bokeh_samples(photo::lens_samples_for(coc), dof.bokeh), photo::accumulation_sample_limit())};
+}
+
+photo::LensWeights lens_weights(unsigned index, unsigned count, const photo::BokehSettings &bokeh, const photo::TileWindow &window,
+                                const photo::TileWindow &frame) {
+    photo::LensWeights weights;
+    count = std::max(count, 1u);
+    const auto sample = photo::lens_sample(index % count, count, 1, bokeh);
+    const auto tint = photo::fringe_weights(sample.rim, bokeh.fringe);
+    weights.tint[0] = tint.r, weights.tint[1] = tint.g, weights.tint[2] = tint.b;
+    weights.lensX = sample.ux, weights.lensY = sample.uy, weights.reach = photo::swirl_reach(bokeh.swirl), weights.swirl = std::clamp(bokeh.swirl, 0.f, 1.f);
+    weights.highlight = photo::highlight_strength(bokeh.highlight);
+    weights.catEye = photo::Bokeh(bokeh.shape) == photo::Bokeh::CatEye ? 1.f : 0.f;
+    weights.karis = photo::Bokeh(bokeh.shape) == photo::Bokeh::Circle && weights.highlight == 0 ? 1.f : 0.f;
+    weights.window[0] = window.x, weights.window[1] = window.y, weights.window[2] = window.w, weights.window[3] = window.h;
+    weights.frame[0] = frame.x, weights.frame[1] = frame.y, weights.frame[2] = frame.w, weights.frame[3] = frame.h;
+    weights.aspect = nativeHeight && frame.h > 0 ? float(nativeWidth) * frame.w / (float(nativeHeight) * frame.h) : 1.f;
+    return weights;
 }
 
 photo::DofMode current_dof_mode(const State &state) {
@@ -40,7 +58,7 @@ void update_dof(const State &state, Shot shot) {
     static bool unitsWanted;
     static DWORD unitRetry;
     const DWORD now = GetTickCount();
-    const bool wantUnits = dof.enabled && photo_active(state);
+    const bool wantUnits = current_dof_mode(state) == photo::DofMode::Native;
     if (wantUnits != unitsWanted || (wantUnits && !filters::native_dof().ready && now - unitRetry >= 2000)) {
         set_native_dof_units(wantUnits);
         unitsWanted = wantUnits;
@@ -54,14 +72,25 @@ void update_dof(const State &state, Shot shot) {
         float world[3];
         trackingFound = character_point(partner, eyes, world);
         if (trackingFound) {
-            const float depth = std::clamp(photo::view_depth(state.pose, {world[0], world[1], world[2]}), photo::minFocus, photo::maxFocus);
+            const float poseDepth = photo::view_depth(state.pose, {world[0], world[1], world[2]});
+            float viewDepth = 0;
+            const bool rendered = rendered_view_depth(world, viewDepth);
+            static DWORD lastTrackLog;
+            if (now - lastTrackLog >= 3000) {
+                lastTrackLog = now;
+                char line[200];
+                snprintf(line, sizeof line, "Lock-On focus: point %.1f %.1f %.1f, pose depth %.1f, rendered view depth %.1f%s",
+                         world[0], world[1], world[2], poseDepth, viewDepth, rendered ? "" : " (no view yet)");
+                log_line(line);
+            }
+            const float depth = std::clamp(rendered ? viewDepth : poseDepth, photo::minFocus, photo::maxFocus);
             if (photo::focus_changed(dof.focus, depth)) dof.focus = depth;
         }
     }
     const auto mode = current_dof_mode(state);
     static photo::DofSettings observed;
     if (dof.enabled != observed.enabled || dof.focus != observed.focus || dof.fNumber != observed.fNumber ||
-        dof.boost != observed.boost || dof.nearRange != observed.nearRange || dof.farRange != observed.farRange) {
+        dof.boost != observed.boost || dof.bokeh != observed.bokeh) {
         observed = dof;
         dofEditedAt = now;
     }
@@ -69,9 +98,10 @@ void update_dof(const State &state, Shot shot) {
     const bool editing = dofSliderActive && capturing();
     if (half || (!editing && now - dofEditedAt >= DWORD(layout.dofDelayMs))) previewDof = dof;
     const bool takingPhoto = shot == Shot::Quality || shot == Shot::Png;
-    const bool showLive = (layout.liveDof || half) && previewDof.enabled;
+    // The engine filter is real time: its blur always uses the photo values (live preview is for lens samples).
+    const bool showLive = previewDof.enabled;
     filters::set_dof_override(mode == photo::DofMode::Native && (takingPhoto || (shot == Shot::None && showLive)),
-                              takingPhoto ? dof : previewDof);
+                              takingPhoto ? dof : previewDof, cameraP00.load());
     if (dof.enabled && now - lastDofReport >= 2000) {
         filters::report_native_dof(mode == photo::DofMode::Native ? "native preview" : "aperture capture only");
         lastDofReport = now;
@@ -120,13 +150,15 @@ void update_preview(IDirect3DDevice9 *device, const State &state) {
     const float p00 = cameraP00.load() ? cameraP00.load() : 1.f;
     const unsigned width = half ? unsigned(nativeWidth * photo_layout(nativeWidth, nativeHeight, captureSettings.render_grid()).magnification()) : nativeWidth;
     const float radius = photo::lens_radius(p00, previewDof.fNumber, previewDof.boost);
-    const unsigned samples = photo::lens_samples_for(photo::coc_pixels(radius, p00, width, previewDof.focus, 0));
+    const unsigned samples = std::min(photo::bokeh_samples(photo::lens_samples_for(photo::coc_pixels(radius, p00, width, previewDof.focus, 0)),
+                                                           previewDof.bokeh), photo::accumulation_sample_limit());
     const unsigned target = half ? samples : std::min(samples, 96u);
     if (preview.focus != previewDof.focus || preview.fNumber != previewDof.fNumber ||
-        preview.boost != previewDof.boost || preview.target != target) {
+        preview.boost != previewDof.boost || preview.bokeh != previewDof.bokeh || preview.target != target) {
         preview.focus = previewDof.focus;
         preview.fNumber = previewDof.fNumber;
         preview.boost = previewDof.boost;
+        preview.bokeh = previewDof.bokeh;
         preview.target = target;
         stop_preview("lens changed");
     }
@@ -138,6 +170,7 @@ void update_preview(IDirect3DDevice9 *device, const State &state) {
         lensCount.store(preview.target);
         lensFNumber.store(previewDof.fNumber);
         lensBoost.store(previewDof.boost);
+        store_lens_bokeh(previewDof.bokeh);
         lensFocus.store(previewDof.focus);
         filters::set_capture_lock(true, false);
         skipBlur.store(true);
@@ -151,7 +184,9 @@ void update_preview(IDirect3DDevice9 *device, const State &state) {
     }
     if (preview.discard) --preview.discard;
     else if (preview.samples < preview.target) {
-        const HRESULT added = photo::accumulate_back_buffer(device, preview.samples == 0);
+        const HRESULT added = photo::accumulate_back_buffer(device, preview.samples == 0,
+                                                            lens_weights(preview.samples, preview.target, previewDof.bokeh, {0, 0, 1, 1},
+                                                                         photo::photo_frame(photo_layout(nativeWidth, nativeHeight, 1))));
         if (FAILED(added)) {
             char line[100];
             snprintf(line, sizeof line, "Depth of field preview accumulation failed HRESULT=0x%08lx", static_cast<unsigned long>(added));
@@ -160,6 +195,11 @@ void update_preview(IDirect3DDevice9 *device, const State &state) {
             return stop_preview("GPU error");
         }
         ++preview.samples;
+        // The swirl, fringe and cat eye weights belong to one lens position: skip the frames that may still show the
+        // previous one (the capture does the same with its warm-up). RE Revelations applies the projection at its camera
+        // tick, kEngineSettle frames later than RE5. Plain bokeh averages the same either way.
+        if (previewDof.bokeh.swirl > 0 || previewDof.bokeh.fringe != 0 || photo::Bokeh(previewDof.bokeh.shape) == photo::Bokeh::CatEye)
+            preview.discard = 1 + kEngineSettle;
     }
     // The next frame renders the next lens position; after the target the last one is kept.
     jitterSample.store(std::min(preview.samples, preview.target - 1));

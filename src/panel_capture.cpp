@@ -9,6 +9,45 @@ float zoom_fov_limit(const photo::Settings &settings) {
     return aspect > 0 ? std::min(settings.maxFov, photo::vertical_fov_for_focal_length(150.f, aspect)) : settings.minFov;
 }
 
+// Every frame of a capture comes through here. The first one decides whether the scene is pillarboxed (a 2.35:1
+// cutscene on a wider screen); the bars are then cut off every frame of that capture, so the tiles, seams and photo
+// use the rendered area only (tiles render inside the same narrower viewport).
+unsigned screen_width() { return nativeWidth; }
+unsigned screen_height() { return nativeHeight; }
+
+HRESULT read_scene(IDirect3DDevice9 *device, photo::Image &image) {
+    const HRESULT hr = photo::read_frame(device, image, {nativeWidth, nativeHeight});
+    if (FAILED(hr)) return hr;
+    if (!pillarChecked) {
+        pillarChecked = true;
+        // In a cutscene the bars follow from the screen size (bloom and the grade can blur them in the pixels).
+        const unsigned measured = photo::pillarbox_width(image.pixels.data(), image.width, image.height);
+        // Only when the outermost columns are dark (a mod that removes the bars leaves picture there).
+        const unsigned expected = scene_in_cutscene() && photo::edge_columns_mean(image.pixels.data(), image.width, image.height) <= 40
+                                      ? photo::cutscene_pillarbox(image.width, image.height) : 0;
+        capturePillar = expected ? expected : measured;
+        if (capturePillar) {
+            char line[160];
+            snprintf(line, sizeof line, "Capture: %u px black bars at both sides (pillarboxed %s, measured %u), photo uses %ux%u",
+                     capturePillar, expected ? "cutscene" : "scene", measured, image.width - 2 * capturePillar, image.height);
+            log_line(line);
+        }
+    }
+    photo::crop_columns(image.pixels, image.width, image.height, capturePillar);
+    // A widened cutscene can leave a thin black line from its bar sprites (hidden, this is the safety net).
+    if (cutscene_widened()) {
+        const unsigned filled = photo::fill_black_bands(image.pixels.data(), image.width, image.height);
+        static unsigned reported;
+        if (filled && filled != reported) {
+            reported = filled;
+            char line[100];
+            snprintf(line, sizeof line, "Capture: %u black line rows of the widened cutscene filled", filled);
+            log_line(line);
+        }
+    }
+    return hr;
+}
+
 void set_overlays(bool off) {
     if (!off) {
         for (void *unit : overlaysOff) set_unit_drawn(unit, true);
@@ -16,10 +55,16 @@ void set_overlays(bool off) {
         return;
     }
     if (!overlaysOff.empty()) return;
-    EngineFilter found[16];
+    EngineFilter found[64];
     const unsigned count = engine_filters(found, std::size(found));
     for (unsigned i = 0; i < count; ++i)
-        if (!strcmp(found[i].name, "uImagePlaneFilter") && set_unit_drawn(found[i].unit, false)) overlaysOff.push_back(found[i].unit);
+        // uTVNoiseFilter: the cutscene film border and noise, drawn at every tile's own edges (the vertical seams of
+        // tiled cutscene photos); its border comes back through the fitted plane layer, its per-frame noise does not.
+        if ((!strcmp(found[i].name, "uImagePlaneFilter") || !strcmp(found[i].name, "uTVNoiseFilter")) &&
+            set_unit_drawn(found[i].unit, false)) {
+            overlaysOff.push_back(found[i].unit);
+            log_line((std::string("Tile capture: screen overlay ") + found[i].name + " off").c_str());
+        }
 }
 
 // The shutter through winmm, which mixes beside the game's own audio: the recorded Olympus E-1 (CC0,
@@ -109,6 +154,8 @@ void clear_capture() {
     extraFlipY.store(false);
     gpuSample = 0;
     captureWarmup = 0;
+    pillarChecked = false;
+    capturePillar = 0;
 }
 
 void queue_frame(const photo::TileLayout &tileLayout, unsigned index, unsigned samples, unsigned sample, unsigned warmup) {
@@ -182,7 +229,9 @@ void abort_capture(HRESULT status, const char *reason) {
 void start_encoding(photo::TileFallback fallback, const char *reason) {
     // A finished seam lab must not see its own E_PENDING again while the fallback is written.
     tiles->result.store(S_FALSE);
-    tiles->retryOnSeam.store(!seamRetried && tiles->layout.count() > 1);
+    // Another guard band does not change the lens-sample residue: lens tiles never render twice for a seam.
+    tiles->lensSamples.store(apertureSession);
+    tiles->retryOnSeam.store(!seamRetried && tiles->layout.count() > 1 && (!apertureSession || captureSettings.diagnostics));
     if (!stageEncode) stageEncode = GetTickCount64();
     end_jitter();
     skipBlur.store(false);
@@ -313,13 +362,20 @@ void start_seam_lab() {
     lab.active = lab.ran = true;
     seamRetried = true;
     lab.layout = tiles->layout;
+    // The pair of the rejected seam: the first two tiles of the top row for a left-right seam, else the first column.
+    const unsigned worst = tiles->worstSeam.load();
+    const bool leftRight = tiles->leftRightSeam.load() && lab.layout.nx > 1;
     lab.upperIndex = 0;
-    lab.lowerIndex = lab.layout.nx;
+    lab.lowerIndex = leftRight ? 1 : lab.layout.nx;
+    if (worst && (worst >> 8) < lab.layout.count()) { // the worst visible seam (0.22.61: the lower pair)
+        lab.upperIndex = worst & 255;
+        lab.lowerIndex = worst >> 8;
+    }
     using K = SeamVariant;
     lab.variants = {{K::Baseline, 0, nullptr, "baseline", -1}, {K::EqualGuards, 0, nullptr, "equal guard bands", -1},
                     {K::Shift, .5f, nullptr, "vertical shift +0.5 px", -1}, {K::Shift, -.5f, nullptr, "vertical shift -0.5 px", -1},
                     {K::FlipY, 0, nullptr, "flipped vertical offset", -1}};
-    EngineFilter found[16];
+    EngineFilter found[64];
     const unsigned count = engine_filters(found, std::size(found));
     for (unsigned i = 0; i < count; ++i) lab.variants.push_back({K::FilterOff, 0, found[i].unit, found[i].name, -1});
     char line[120];
@@ -380,8 +436,8 @@ void seam_lab_frame(photo::Image &image) {
     v.error = photo::vertical_seam_error(variant_layout(v), lab.upperIndex, lab.upper.pixels.data(), lab.lowerIndex,
                                          image.pixels.data());
     char line[160];
-    snprintf(line, sizeof line, "Seam lab %u/%u %s: vertical overlap mean abs RGB=%.3f", lab.current + 1,
-             unsigned(lab.variants.size()), v.name, v.error);
+    snprintf(line, sizeof line, "Seam lab %u/%u %s: tile %u/%u overlap mean abs RGB=%.3f", lab.current + 1,
+             unsigned(lab.variants.size()), v.name, lab.upperIndex + 1, lab.lowerIndex + 1, v.error);
     log_line(line);
     apply_variant(v, false);
     lab.phase = 0;
@@ -410,7 +466,9 @@ bool request_photo(const State &state) {
 void lens_capture_frame(IDirect3DDevice9 *device, const State &state) {
     if (!jitterHits.load())
         return start_encoding(photo::TileFallback::Projection, "Lens sample: gameplay projection did not run; writing native fallback");
-    const HRESULT added = photo::accumulate_back_buffer(device, gpuSample == 0);
+    const HRESULT added = photo::accumulate_back_buffer(
+        device, gpuSample == 0, lens_weights(gpuSample, sessionSamples, lens_bokeh(), photo::tile_window(jitterLayout, jitterTile.load() & 255),
+                                         photo::photo_frame(jitterLayout)));
     if (FAILED(added)) return abort_capture(added, "GPU lens accumulation");
     if (++gpuSample < sessionSamples) {
         jitterSample.store(gpuSample);
@@ -422,7 +480,7 @@ void lens_capture_frame(IDirect3DDevice9 *device, const State &state) {
     HRESULT hr = photo::show_accumulation(device);
     // The colour grade applies once to the lens average, as on screen.
     if (SUCCEEDED(hr)) preview_grade(device, state);
-    if (SUCCEEDED(hr)) hr = photo::read_frame(device, image, {nativeWidth, nativeHeight});
+    if (SUCCEEDED(hr)) hr = read_scene(device, image);
     if (FAILED(hr)) return abort_capture(hr, "lens average readback");
     gpuSample = 0;
     accept_tile(image);
@@ -437,8 +495,8 @@ void capture_tile_frame(photo::Image &image) {
         case Probe::Identity: {
             const auto d = photo::frame_difference(tiles->reference.pixels.data(), image.pixels.data(), image.width * image.height);
             char line[180];
-            snprintf(line, sizeof line, "Native vs 1x1 zero-offset projection pixels=%u changed=%u mean abs RGB=%.5f max=%u",
-                     image.width * image.height, d.changed, d.meanError, d.maximum);
+            snprintf(line, sizeof line, "Native vs 1x1 zero-offset projection pixels=%u changed=%u over12=%u mean abs RGB=%.5f max=%u",
+                     image.width * image.height, d.changed, d.large, d.meanError, d.maximum);
             log_line(line);
             {
                 // Where the difference is: a local one (HUD, overlay) or the whole frame (frame noise, projection).
@@ -614,6 +672,122 @@ void focus_frame(const State &state, photo::Image &image) {
     clear_capture();
 }
 
+// Black line probe: a widened cutscene can leave a thin full-width black line (rows 1084-1089 on 2560x1440,
+// 0.22.61-0.22.64) drawn by something that kept the old cutscene area. Once per game run, on a frozen widened
+// cutscene with no photo in progress, each drawn unit class (then all screen layouts) is left undrawn for two
+// frames while the scene frame is read back before the colour preview; the first one whose absence removes the line
+// stays undrawn while cutscenes are widened (by class name in later cutscenes too).
+struct BlackLineProbe {
+    int stage = 0;          // 0 waiting, 1 baseline, 2 testing, 3 done
+    unsigned wait = 0, row = 0, rows = 0, index = 0, classCount = 0;
+    ProbeClass classes[96];
+    bool wasDrawn[96]{};
+    std::string found;      // the class (or "layouts") that drew the line, kept for later cutscenes
+    bool appliedFound = false;
+} blackLine;
+
+void probe_set(unsigned index, bool off) {
+    auto &b = blackLine;
+    if (index < b.classCount) {
+        auto &c = b.classes[index];
+        for (unsigned i = 0; i < c.count && i < std::size(b.wasDrawn); ++i) {
+            if (off) b.wasDrawn[i] = set_unit_drawn(c.units[i], false);
+            else if (b.wasDrawn[i]) set_unit_drawn(c.units[i], true);
+        }
+    } else set_probe_hide_layouts(off);
+}
+
+bool probe_line_present(IDirect3DDevice9 *device) {
+    photo::Image image;
+    if (FAILED(photo::read_frame(device, image, {nativeWidth, nativeHeight}))) return true;
+    unsigned start = 0, count = 0;
+    return photo::find_black_band(image.pixels.data(), image.width, image.height, start, count) &&
+           start <= blackLine.row + 2 && start + count + 2 >= blackLine.row + blackLine.rows;
+}
+
+void keep_found(const char *how) {
+    auto &b = blackLine;
+    if (b.found == "layouts") {
+        set_probe_hide_layouts(true, true);
+    } else {
+        ProbeClass classes[96];
+        const unsigned count = probe_classes(classes, 96);
+        for (unsigned i = 0; i < count; ++i)
+            if (b.found == classes[i].name)
+                for (unsigned u = 0; u < classes[i].count; ++u)
+                    if (set_unit_drawn(classes[i].units[u], false)) keep_hidden_while_widened(classes[i].units[u]);
+    }
+    char line[160];
+    snprintf(line, sizeof line, "Black line probe: %s kept undrawn while the cutscene is widened (%s)", b.found.c_str(), how);
+    log_line(line);
+}
+
+void run_black_line_probe(IDirect3DDevice9 *device, const State &state) {
+    auto &b = blackLine;
+    const bool busy = currentShot != Shot::None || requestedShot != Shot::None || tiles || encoding || preview.active || hudDelay;
+    if (!cutscene_widened() || !state.frozen || busy) {
+        if (b.stage == 2) { // interrupted: give the candidate back and start over next time
+            probe_set(b.index, false);
+            b.stage = 0;
+        }
+        if (!cutscene_widened()) b.appliedFound = false, b.stage = b.stage == 3 ? 3 : 0, b.wait = 0;
+        return;
+    }
+    if (!b.found.empty()) { // found in an earlier cutscene: hide it again
+        if (!b.appliedFound) {
+            b.appliedFound = true;
+            keep_found("found earlier");
+        }
+        return;
+    }
+    if (b.stage == 3) return;
+    if (b.stage == 0) {
+        if (++b.wait < 30) return; // let the widened frame settle
+        b.stage = 1;
+    }
+    char line[200];
+    if (b.stage == 1) {
+        photo::Image image;
+        if (FAILED(photo::read_frame(device, image, {nativeWidth, nativeHeight}))) return;
+        if (!photo::find_black_band(image.pixels.data(), image.width, image.height, b.row, b.rows)) {
+            log_line("Black line probe: no thin black line in the widened scene frame (before the colour preview)");
+            b.stage = 3;
+            return;
+        }
+        b.classCount = probe_classes(b.classes, 96);
+        snprintf(line, sizeof line, "Black line probe: line at rows %u-%u, testing %u drawn unit classes and the screen layouts",
+                 b.row, b.row + b.rows - 1, b.classCount);
+        log_line(line);
+        b.index = 0;
+        probe_set(b.index, true);
+        b.wait = 2;
+        b.stage = 2;
+        return;
+    }
+    if (b.wait) {
+        --b.wait;
+        return;
+    }
+    const bool present = probe_line_present(device);
+    const char *name = b.index < b.classCount ? b.classes[b.index].name : "layouts";
+    probe_set(b.index, false);
+    if (!present) {
+        b.found = name;
+        snprintf(line, sizeof line, "Black line probe: the line goes away without %s", name);
+        log_line(line);
+        keep_found("found now");
+        b.stage = 3;
+        return;
+    }
+    if (++b.index > b.classCount) {
+        log_line("Black line probe: no unit class or layout draws the line (it stays with each one left out)");
+        b.stage = 3;
+        return;
+    }
+    probe_set(b.index, true);
+    b.wait = 2;
+}
+
 void before_present(IDirect3DDevice9 *device) {
     // Mod work at the engine's pre-Present; a frame of a photo in progress (shot, tiles or encoding) counts as capture.
     PERF_SCOPE(perf::enabled && (currentShot != Shot::None || requestedShot != Shot::None || tiles || encoding)
@@ -637,6 +811,7 @@ void before_present(IDirect3DDevice9 *device) {
     heldPreview.store(previewDown && gameWindow && game_in_front() && preview_available(state));
     if ((pressed || (pendingShortcuts.fetch_and(~unsigned(Shutter)) & Shutter)) && requestedShot == Shot::None && currentShot == Shot::None)
         request_photo(state);
+    run_black_line_probe(device, state);
     const bool rawProbe = currentShot == Shot::Stability;
     screenEffectsHeld = captureHud.load() || hudDelay || tiles || requestedShot == Shot::Quality || requestedShot == Shot::Png;
     filters::set_bloom_user(photo::bloom_user(grade, photo_active(state)));
@@ -720,7 +895,7 @@ void before_present(IDirect3DDevice9 *device) {
         if (hudDelay && --hudDelay) {
             requestedShot = request;
             request = Shot::None;
-        } else if (FAILED(photo::read_frame(device, hudFrame, {nativeWidth, nativeHeight}))) {
+        } else if (FAILED(read_scene(device, hudFrame))) {
             hudFrame = {};
             log_line("HUD frame readback failed; the photo is saved without the HUD");
         }
@@ -755,7 +930,7 @@ void before_present(IDirect3DDevice9 *device) {
             }
             if (lab.active) {
                 photo::Image image;
-                const auto hr = photo::read_frame(device, image, {nativeWidth, nativeHeight});
+                const auto hr = read_scene(device, image);
                 if (FAILED(hr)) abort_capture(hr, "seam lab readback");
                 else seam_lab_frame(image);
                 break;
@@ -767,7 +942,7 @@ void before_present(IDirect3DDevice9 *device) {
                 break;
             }
             photo::Image image;
-            const auto hr = photo::read_frame(device, image, {nativeWidth, nativeHeight});
+            const auto hr = read_scene(device, image);
             if (FAILED(hr)) {
                 abort_capture(hr, "readback");
                 break;
@@ -820,8 +995,18 @@ void before_present(IDirect3DDevice9 *device) {
             apertureSession = current_dof_mode(state) == photo::DofMode::Aperture;
             if ((shotLayout.count() > 1 || shotLayout.magnification() != 1 || captureSettings.samples > 1 || apertureSession) &&
                 !photo::stable_for_aa(diff, count)) {
-                abort_capture(E_ABORT, "frozen scene exceeded the stability threshold");
-                break;
+                // What moved and where (a local cell: an effect or overlay; every cell: the whole frame).
+                const auto cells = photo::grid_errors(firstFrame.pixels.data(), image.pixels.data(), image.width, image.height);
+                const bool noise = photo::frame_noise_only(diff, count, cells);
+                char grid[340];
+                int n = snprintf(grid, sizeof grid, "%s frozen scene: mean abs RGB %.3f over12 %u/%u max %u; by 4x4 region:",
+                                 noise ? "Noisy (frame noise, capture continues)" : "Unstable", diff.meanError, diff.large, count, diff.maximum);
+                for (unsigned i = 0; i < 16 && n < int(sizeof grid) - 8; ++i) n += snprintf(grid + n, sizeof grid - n, "%s%.2f", i % 4 ? " " : " | ", cells[i]);
+                log_line(grid);
+                if (!noise) {
+                    abort_capture(E_ABORT, "frozen scene exceeded the stability threshold");
+                    break;
+                }
             }
             try {
                 auto settings = captureSettings;
@@ -832,6 +1017,7 @@ void before_present(IDirect3DDevice9 *device) {
                     lensCount.store(sessionSamples);
                     lensFNumber.store(dof.fNumber);
                     lensBoost.store(dof.boost);
+                    store_lens_bokeh(dof.bokeh);
                     lensFocus.store(dof.focus);
                     char line[200];
                     if (verbose_log()) {
@@ -903,7 +1089,7 @@ void jitter_projection(const void *camera, float *matrix, uintptr_t caller) {
             focusW = 0;
         } else {
             const float radius = photo::lens_radius(matrix[0], lensFNumber.load(), lensBoost.load());
-            lens = photo::lens_sample(sample % std::max(lensCount.load(), 1u), std::max(lensCount.load(), 1u), radius);
+            lens = photo::lens_sample(sample % std::max(lensCount.load(), 1u), std::max(lensCount.load(), 1u), radius, lens_bokeh());
         }
         applied = photo::aperture_projection(shaped, lens.x, lens.y, focusW) &&
                   photo::tile_projection(shaped, tileLayout, index, 0, 1, flipY);

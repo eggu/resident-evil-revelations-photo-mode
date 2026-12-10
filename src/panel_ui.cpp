@@ -79,7 +79,14 @@ void save_camera(int slot) {
 }
 
 void set_open(bool value) {
-    if (open.exchange(value) != value) log_line(value ? "Photo Mode panel opened" : "Photo Mode panel closed");
+    if (open.exchange(value) == value) return;
+    log_line(value ? "Photo Mode panel opened" : "Photo Mode panel closed");
+    static photo::PanelAuto automatic;
+    const auto state = snapshot();
+    const auto r = photo::panel_auto(value, layout.autoFreeze, layout.autoFree, state.frozen, state.view, automatic);
+    if (r.freeze) request(Freeze);
+    if (r.free) request(Free);
+    if (r.release) request(ReleaseCamera);
 }
 
 void load_font() {
@@ -355,6 +362,18 @@ void draw_depth_of_field(const State &state, int &result) {
         if (edited || ImGui::IsItemDeactivatedAfterEdit()) dofEditedAt = GetTickCount();
         return edited;
     };
+    const char *methods[] = {T("Auto", "자동"), T("Engine", "엔진"), T("Lens samples", "렌즈 누적")};
+    if (radio_row(T("Method", "방식"), dof.method, methods, int(std::size(methods)))) {
+        log_line(dof.method == 1 ? "Depth of field method: engine" : dof.method == 2 ? "Depth of field method: lens samples" : "Depth of field method: auto");
+        changed = true;
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", T("Engine: the game's own real-time depth of field, also outside cutscenes. "
+                                  "Lens samples: several renders of a frozen photo, with bokeh shapes. Auto picks the engine where it can.",
+                                  "엔진: 게임 자체의 실시간 피사계 심도(컷신 밖에서도). "
+                                  "렌즈 누적: 정지한 사진을 여러 번 렌더링하며 보케 모양을 고를 수 있습니다. 자동은 가능하면 엔진을 씁니다."));
+    if (dof.method == int(photo::DofMethod::Engine) && !filters::native_dof().ready)
+        ImGui::TextDisabled("%s", T("The engine depth of field is not available in this scene yet", "이 장면에는 아직 엔진 피사계 심도가 없습니다"));
     ImGui::TextUnformatted(T("Background blur", "배경 흐림"));
     const char *levels[] = {T("Subtle", "약하게"), T("Soft", "조금"), T("Medium", "보통"), T("Strong", "강하게"), T("Maximum", "최대")};
     for (int i = 0; i < 5; ++i) {
@@ -391,9 +410,11 @@ void draw_depth_of_field(const State &state, int &result) {
     if (focusMode == photo::FocusMode::Manual) {
         const bool frozenCamera = state.frozen && state.camera;
         ImGui::BeginDisabled(!frozenCamera || hold_capture_pose() || focusMode == photo::FocusMode::Track);
-        if (ImGui::Button(T("Focus on screen centre", "화면 중앙에 초점"))) {
-            focusX.store(.5f);
-            focusY.store(.5f);
+        if (ImGui::Button(T("Focus on frame centre", "프레임 중앙에 초점"))) {
+            // The photo frame's centre (it can be narrower than the screen and shifted by the frame offset).
+            const auto frame = photo::frame_rect(nativeWidth, nativeHeight, photo::Aspect(layout.aspect), layout.frameOffset / 100.f);
+            focusX.store(nativeWidth ? (frame.x + frame.w * .5f) / nativeWidth : .5f);
+            focusY.store(nativeHeight ? (frame.y + frame.h * .5f) / nativeHeight : .5f);
             focusRequested.store(true);
         }
         if (button_inline(pickArmed.load() ? T("Click the scene...", "장면을 클릭하세요...") : T("Focus on a clicked point", "클릭한 지점에 초점"), false))
@@ -425,14 +446,55 @@ void draw_depth_of_field(const State &state, int &result) {
         ImGui::TextWrapped(T("%.0f mm (35 mm equivalent) · background blur about %.0f px · %u lens samples",
                              "35mm 환산 %.0fmm · 배경 흐림 원 약 %.0fpx · 렌즈 샘플 %u개"),
                            plan.focal, plan.coc, plan.samples);
+        if (photo::lens_copy_spacing(plan.coc, plan.samples) > 2 * photo::lensCopySpacing)
+            ImGui::TextWrapped("%s", T("The blur is larger than the lens samples can fill: point lights may break into dots. "
+                                       "Lower the blur multiplier or raise the f-number.",
+                                       "흐림이 렌즈 샘플로 채울 수 있는 크기보다 큽니다. 점광원이 점 무리로 갈라질 수 있으니 흐림 배율을 낮추거나 f값을 올리세요."));
     }
     const bool native = current_dof_mode(state) == photo::DofMode::Native;
-    if (native) {
-        changed |= lensSlider(T("Near blur range", "근거리 흐림 범위"), &dof.nearRange, 0, 5000, "%.0f",
-                                      ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
-        changed |= lensSlider(T("Far blur range", "원거리 흐림 범위"), &dof.farRange, 0, 20000, "%.0f",
-                                      ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
-    } else {
+    if (!native) {
+        auto &b = dof.bokeh;
+        using photo::Bokeh;
+        // Menu order (the INI keeps the enum values).
+        const Bokeh order[] = {Bokeh::Circle, Bokeh::Smooth, Bokeh::Bubble, Bokeh::Onion, Bokeh::CatEye, Bokeh::Blades, Bokeh::Star, Bokeh::Heart};
+        const char *names[] = {T("Circle", "원형"), T("Smooth", "부드러운"), T("Bubble", "버블"), T("Onion rings", "양파 링"),
+                               T("Cat eye", "고양이 눈"), T("Blades", "조리개 날"), T("Star", "별"), T("Heart", "하트")};
+        int item = 0;
+        for (int i = 0; i < int(std::size(order)); ++i) if (int(order[i]) == b.shape) item = i;
+        if (ImGui::Combo(T("Bokeh", "보케"), &item, names, int(std::size(names)))) {
+            b.shape = int(order[item]);
+            changed = true;
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", T("Shape of out-of-focus highlights. Smooth fades to its edge, bubble has a bright rim, onion rings show "
+                                      "concentric lines, ring is a mirror lens; blades, star and heart are shaped openings.",
+                                      "초점 밖 밝은 점의 모양입니다. 부드러운은 가장자리로 갈수록 옅어지고, 버블은 테두리가 밝고, 양파 링은 "
+                                      "동심원 줄무늬, 링은 미러 렌즈입니다. 조리개 날·별·하트는 그 모양의 조리개입니다."));
+        const Bokeh shape = Bokeh(b.shape);
+        if (shape == Bokeh::Blades || shape == Bokeh::Star) {
+            changed |= ImGui::SliderInt(shape == Bokeh::Star ? T("Points", "꼭짓점") : T("Blades", "날 수"), &b.blades, 5, 9, "%d",
+                                        ImGuiSliderFlags_AlwaysClamp);
+            changed |= lensSlider(shape == Bokeh::Star ? T("Star depth", "별 깊이") : T("Blade roundness", "날 둥글기"), &b.roundness, 0, 1,
+                                  "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        }
+        if (shape == Bokeh::Blades || shape == Bokeh::Star || shape == Bokeh::Heart)
+            changed |= lensSlider(T("Rotation", "회전"), &b.rotation, 0, 360, "%.0f°", ImGuiSliderFlags_AlwaysClamp);
+        changed |= lensSlider(T("Anamorphic", "아나모픽"), &b.squeeze, 1, 2, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+        if (b.squeeze > 1.001f)
+            changed |= lensSlider(T("Anamorphic angle", "아나모픽 각도"), &b.squeezeAngle, 0, 180, "%.0f°", ImGuiSliderFlags_AlwaysClamp);
+        changed |= lensSlider(T("Colour fringe", "색 번짐"), &b.fringe, -1, 1, b.fringe < 0 ? "magenta %.2f" : "green %.2f",
+                              ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", T("Coloured bokeh rims (left magenta, right green), as lenses with axial chromatic aberration show.",
+                                      "보케 테두리에 색이 번집니다(왼쪽 마젠타, 오른쪽 초록). 축상 색수차가 있는 렌즈처럼 보입니다."));
+        changed |= lensSlider(T("Highlight boost", "하이라이트 부스트"), &b.highlight, 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", T("Bright points keep their brightness when blurred, so bokeh discs stand out. In-focus areas are unchanged.",
+                                      "밝은 점이 흐려져도 밝기를 유지해 보케 원판이 또렷해집니다. 초점이 맞은 곳은 바뀌지 않습니다."));
+        changed |= lensSlider(T("Swirl", "회오리"), &b.swirl, 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", T("Bokeh toward the picture edges stretches around the centre, like a Helios 44. Takes more lens samples.",
+                                      "화면 가장자리의 보케가 중심을 도는 방향으로 늘어납니다(Helios 44 같은 회오리 보케). 렌즈 샘플이 더 필요합니다."));
         if (preview.active)
             ImGui::Text(T("Preview: %u / %u lens samples", "미리 보기: 렌즈 샘플 %u / %u"), preview.samples, preview.target);
         else if (layout.liveDof && state.frozen && state.camera)
@@ -448,6 +510,64 @@ void draw_depth_of_field(const State &state, int &result) {
     }
 }
 
+// Pause is the world freeze; the timeline and frame steps move the cutscene's scheduler.
+void draw_cutscene_player(const State &state) {
+    if (!state.cutsceneLength) return;
+    group(T("Cutscene", "컷신"), T("Pause, step and scrub the running cutscene. Voices pause with it and stay silent while slowed or after a jump.",
+                                  "진행 중인 컷신을 멈추고, 프레임 단위로 넘기고, 원하는 지점으로 옮깁니다. 음성은 함께 멈추고, 느리게 재생하거나 이동한 뒤에는 그 대사가 생략됩니다."));
+    if (ImGui::Button(state.frozen ? T("Play", "재생") : T("Pause", "일시 정지"))) request(Freeze);
+    const float frame = state.cutsceneFrame;
+    const auto step = [&](const char *label, float delta) {
+        ImGui::SameLine();
+        if (ImGui::Button(label)) cutscene_seek(photo::cutscene_seek(frame, delta, state.cutsceneLength));
+    };
+    step("|<##cs", -frame);
+    step("-1s##cs", -photo::cutsceneFps);
+    step("-1f##cs", -1);
+    step("+1f##cs", 1);
+    step("+1s##cs", photo::cutsceneFps);
+    float scrub = frame;
+    char label[48];
+    snprintf(label, sizeof label, "%.1f / %.1f s", photo::cutscene_time(frame), photo::cutscene_time(float(state.cutsceneLength)));
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::SliderFloat("##cutscene-time", &scrub, 0, float(state.cutsceneLength), label, ImGuiSliderFlags_AlwaysClamp))
+        cutscene_seek(scrub);
+    float speed = state.cutsceneSpeed;
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * .6f);
+    if (ImGui::SliderFloat(T("Speed##cs", "속도##cs"), &speed, .25f, 2, "%.2fx", ImGuiSliderFlags_AlwaysClamp)) cutscene_speed(speed);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("1x##cs-speed")) cutscene_speed(1);
+}
+
+// Moves the player or the partner while the world is frozen; the freeze ending puts them back.
+void draw_placement(const State &state) {
+    group(T("Position", "위치"), T("Move and turn a character while the world is frozen. Unfreezing puts it back.",
+                                  "월드 정지 중에 캐릭터를 옮기고 돌립니다. 정지를 풀면 제자리로 돌아갑니다."));
+    static int who;
+    ImGui::BeginDisabled(!state.frozen);
+    ImGui::RadioButton(T("Player##place", "플레이어##place"), &who, 0);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!state.partnerAvailable);
+    ImGui::RadioButton(T("Partner##place", "파트너##place"), &who, 1);
+    ImGui::EndDisabled();
+    const bool partner = who == 1 && state.partnerAvailable;
+    photo::Placement p = placement(partner);
+    bool changed = false;
+    const float move = photo::placementMoveLimit, turn = photo::placementAngleLimit;
+    changed |= ImGui::SliderFloat(T("X (cm)##place", "X (cm)##place"), &p.x, -move, move, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+    changed |= ImGui::SliderFloat(T("Y (cm)##place", "Y (cm)##place"), &p.y, -move, move, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+    changed |= ImGui::SliderFloat(T("Z (cm)##place", "Z (cm)##place"), &p.z, -move, move, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+    changed |= ImGui::SliderFloat(T("Yaw##place", "좌우 회전##place"), &p.yaw, -turn, turn, "%.0f°", ImGuiSliderFlags_AlwaysClamp);
+    changed |= ImGui::SliderFloat(T("Pitch##place", "앞뒤 기울기##place"), &p.pitch, -turn, turn, "%.0f°", ImGuiSliderFlags_AlwaysClamp);
+    changed |= ImGui::SliderFloat(T("Roll##place", "옆 기울기##place"), &p.roll, -turn, turn, "%.0f°", ImGuiSliderFlags_AlwaysClamp);
+    if (changed) request_placement(partner, p);
+    ImGui::BeginDisabled(photo::placement_zero(p));
+    if (ImGui::Button(T("Reset position##place", "위치 초기화##place"))) request_placement(partner, {});
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    if (!state.frozen) ImGui::TextWrapped("%s", T("Freeze the world to move a character.", "캐릭터를 옮기려면 월드를 정지하세요."));
+}
+
 void draw_scene_tab(State state) {
     group(T("World", "월드"), T("Pause the scene and choose what is shown.", "장면을 멈추고 화면에 보일 요소를 고릅니다."));
     ImGui::BeginDisabled(state.freezeReason != photo::Unavailable::None);
@@ -458,6 +578,7 @@ void draw_scene_tab(State state) {
     if (checkbox_inline(keyed(T("Show HUD", "HUD 표시하기"), bound_key(hudKey), "hud").text, &showHud, false)) request(Hud);
     ImGui::EndDisabled();
     unavailable_note(state.freezeReason);
+    draw_cutscene_player(state);
     if (state.freezeReason != state.cameraReason) unavailable_note(state.cameraReason);
     group(T("Characters", "캐릭터"), T("Hide the player or the partner, with shadow, weapon, laser and light.",
                                       "플레이어나 파트너를 그림자, 무기, 레이저, 조명과 함께 숨깁니다."));
@@ -479,6 +600,7 @@ void draw_scene_tab(State state) {
                                     "카메라 모드를 켜거나, 월드를 정지하거나, 'HUD 표시하기'를 해제하세요."));
     else if (hideAvailable && !state.partnerAvailable)
         ImGui::TextWrapped("%s", T("No partner in the current player slots.", "현재 플레이어 슬롯에 파트너가 없습니다."));
+    draw_placement(state);
 }
 
 void draw_camera_section(State state, int &result) {
@@ -963,6 +1085,10 @@ void draw_settings_tab(State state, int &result) {
         layout.fit = true;
         fitRequested = true;
     }
+    group(T("When the panel opens", "패널을 열 때"),
+          T("Closing the panel undoes only what opening it turned on.", "패널을 닫으면 열 때 켠 것만 되돌립니다."));
+    ImGui::Checkbox(T("Freeze the world", "월드 정지"), &layout.autoFreeze);
+    ImGui::Checkbox(T("Start the free camera", "자유 카메라 시작"), &layout.autoFree);
     group(T("Status", "상태 표시"), T("A small summary in a screen corner while a photo feature is on (never in photos).",
                                        "포토 기능이 켜져 있을 때 화면 구석에 작은 요약을 보여 줍니다(사진에는 들어가지 않음)."));
     ImGui::Checkbox(T("Show status", "상태 표시"), &layout.status);
@@ -1306,6 +1432,53 @@ void draw_status_text(const char *text) {
     draw->AddText(font, font->FontSize, ImVec2(origin.x + pad, origin.y + pad), IM_COL32(235, 235, 235, alpha), text);
 }
 
+// The adjustments, output and lens settings are kept without the Save button: written to the INI once they have not
+// changed for a second (each write rewrites the whole INI, so not on every slider step). DOF on/off is not kept.
+bool same_capture(const photo::TileSettings &a, const photo::TileSettings &b) {
+    return a.grid == b.grid && a.samples == b.samples && a.downsample == b.downsample && a.rawTiles == b.rawTiles &&
+           a.diagnostics == b.diagnostics && a.regionX == b.regionX && a.regionY == b.regionY &&
+           a.regionWidth == b.regionWidth && a.regionHeight == b.regionHeight;
+}
+bool same_dof(const photo::DofSettings &a, const photo::DofSettings &b) {
+    // Lock-On moves the focus every frame: it is kept only with the other focus modes.
+    const bool tracking = photo::FocusMode(a.focusMode) == photo::FocusMode::Track && a.focusMode == b.focusMode;
+    return (tracking || a.focus == b.focus) && a.fNumber == b.fNumber && a.boost == b.boost && a.focusMode == b.focusMode &&
+           a.trackPoint == b.trackPoint && a.method == b.method && a.bokeh == b.bokeh;
+}
+void autosave_settings() {
+    static bool started;
+    static auto savedGrade = photo::grade_to_ini(grade);
+    static auto savedCapture = captureSettings;
+    static auto savedDof = dof;
+    static DWORD changedAt;
+    if (!started) { // the values read at start are already in the INI
+        started = true;
+        return;
+    }
+    const auto currentGrade = photo::grade_to_ini(grade);
+    const bool gradeChanged = currentGrade != savedGrade, captureChanged = !same_capture(captureSettings, savedCapture),
+               dofChanged = !same_dof(dof, savedDof);
+    if (!gradeChanged && !captureChanged && !dofChanged) {
+        changedAt = 0;
+        return;
+    }
+    // Debounce: wait until the values have stayed the same for a second.
+    static auto lastGrade = currentGrade;
+    static auto lastCapture = captureSettings;
+    static auto lastDof = dof;
+    const DWORD now = GetTickCount();
+    if (!changedAt || currentGrade != lastGrade || !same_capture(captureSettings, lastCapture) || !same_dof(dof, lastDof)) {
+        changedAt = now;
+        lastGrade = currentGrade, lastCapture = captureSettings, lastDof = dof;
+        return;
+    }
+    if (now - changedAt < 1000 || ImGui::IsAnyItemActive()) return;
+    changedAt = 0;
+    if (gradeChanged && save_grade(grade)) savedGrade = currentGrade;
+    if (captureChanged && save_capture_settings(captureSettings)) savedCapture = captureSettings;
+    if (dofChanged && save_dof(dof)) savedDof = dof;
+}
+
 void draw_overlays() {
     const bool half = half_preview();
     if (!half) draw_status(snapshot());
@@ -1427,6 +1600,7 @@ void render(IDirect3DDevice9 *device, bool panelOpen) {
                 log_line(line);
             }
         }
+        autosave_settings();
         draw_overlays();
     }
     ImGui::Render();

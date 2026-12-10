@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -9,19 +10,54 @@
 // Depth of field by aperture accumulation: every sample moves the eye across the lens disk and
 // shears the projection so the focus plane stays on the same pixels (a thin lens, PBRT 4ed 5.2).
 namespace photo {
+// Bokeh: the shape of the lens opening the lens samples cover (after Lightroom's Lens Blur bokeh choices).
+// Circle; Bubble (brighter rim); Blades (polygon of 5 to 9 blades, rotated, rounded 0 sharp to 1 circle); CatEye
+// (circle clipped toward the frame edges). Squeeze 1..2 stretches it vertically like an anamorphic lens.
+// Smooth (bright centre, apodization), Onion (concentric rings), Star (points from the blade count, valley depth from
+// the roundness) and Heart follow the same idea. squeezeAngle turns the anamorphic stretch (0 vertical). fringe
+// -1..1 colours the bokeh rim magenta or green; swirl 0..1 stretches the bokeh around the frame centre toward the edges.
+// CatEye (3, formerly the ring): a circle the accumulation clips toward the frame edges into the lens-shaped
+// opening of optical vignetting.
+enum class Bokeh { Circle, Bubble, Blades, CatEye, Smooth, Onion, Star, Heart };
+struct BokehSettings {
+    int shape = 0, blades = 5;
+    float rotation = 0, roundness = 0, squeeze = 1, squeezeAngle = 0, fringe = 0, swirl = 0; // angles in degrees
+    float highlight = 0; // 0..1 highlight boost (highlight_gain)
+    bool operator==(const BokehSettings &o) const {
+        return shape == o.shape && blades == o.blades && rotation == o.rotation && roundness == o.roundness && squeeze == o.squeeze &&
+               squeezeAngle == o.squeezeAngle && fringe == o.fringe && swirl == o.swirl && highlight == o.highlight;
+    }
+    bool operator!=(const BokehSettings &o) const { return !(*this == o); }
+};
+
 struct DofSettings {
     bool enabled = false;
     float focus = 400;      // engine units (about centimetres) along the view axis
     float fNumber = 2.8f;   // photographic f-number: smaller blurs more
     float boost = 4;        // blur multiplier over the physical lens (RE5 sets are small and soft)
-    float nearRange = 150, farRange = 1500; // native uDOFFilter blur ranges around the focus
     int focusMode = 2;      // FocusMode: manual, one-shot AF, tracking
     int trackPoint = 0;     // TrackPoint
+    int method = 0;         // DofMethod: [DOF] Method
+    BokehSettings bokeh;    // lens samples only
 };
+// Auto: the engine filter where the scene has one, lens accumulation elsewhere. Engine: always the engine's uDOFFilter
+// (real time; blurs only where a filter exists). Aperture: always lens accumulation (frozen photos).
+enum class DofMethod { Auto, Engine, Aperture };
+
+// Engine uDOFFilter strength from the photo lens: k = 1 at f/2.8 x4. The blur limits (0..1) saturate there and the
+// aperture field (+0x4c, which scales the circle of confusion; cutscenes use 1 to 5.3) keeps growing.
+// The blur radius comes from the pass count (+0x20, loop 0x464ac4..0x464d8a) and blur size (+0x40); a filter the
+// game makes outside cutscenes keeps 1 and 1, so the photo lens sets them too.
+struct EngineDofStrength { float limit, aperture; int passes; float blurSize; };
+inline EngineDofStrength engine_dof_strength(float fNumber, float boost) {
+    const float k = 2.8f / fNumber * boost / 4.f;
+    return {std::clamp(k, .2f, 1.f), std::clamp(k * 4.f, .25f, 16.f), std::clamp(int(std::lround(1 + 2 * k)), 1, 6),
+            std::clamp(2 * k, 1.f, 8.f)};
+}
 
 constexpr float minFocus = 20, maxFocus = 30000;
 constexpr float minFNumber = .5f, maxFNumber = 22, maxBoost = 16;
-constexpr unsigned minLensSamples = 12, maxLensSamples = 192;
+constexpr unsigned minLensSamples = 12, maxLensSamples = 1024;
 
 // The game's projection P00 is cot(horizontal FOV / 2); on a 36 mm wide frame that is a focal
 // length of 18 mm * P00 (35 mm equivalent).
@@ -41,6 +77,16 @@ inline float lens_radius(float p00, float fNumber, float boost) {
     return focal_length_35mm(p00) / (2.f * std::max(fNumber, minFNumber)) * .1f * std::max(boost, 0.f);
 }
 
+// Where the engine blur reaches its full strength (its near/far fields, view distances). The draw projects them to
+// depth (0x46445c..0x464528) and ramps the blur linearly in depth, which is linear in 1 / distance: the same curve as
+// the thin-lens circle of confusion |1/focus - 1/distance|. Far at (nearly) infinity makes the ramp exactly that
+// curve with the background at full strength; near at focus / 2 is where the circle is as large as the background's.
+// The aperture only scales the strength (engine_dof_strength). Cutscenes use far 50000 too.
+struct EngineDofRange { float nearDistance, farDistance; };
+inline EngineDofRange engine_dof_range(float focus) {
+    return {std::max(1.f, focus * .5f), std::max(50000.f, focus * 20)};
+}
+
 // Circle of confusion in pixels on a width-pixel image for a point at clip W `distance`
 // (<= 0: infinity) with the lens focused at `focus`.
 inline float coc_pixels(float radius, float p00, unsigned width, float focus, float distance) {
@@ -48,9 +94,16 @@ inline float coc_pixels(float radius, float p00, unsigned width, float focus, fl
     return 2.f * radius * std::fabs(p00) * (width * .5f) * std::fabs(1.f / focus - inverse);
 }
 
-// Lens samples grow with the background blur diameter so small blurs stay quick.
+// Each lens sample draws one copy of a highlight; the copies spread over the blur disc about
+// 0.886 * diameter / sqrt(samples) apart. The count fills the disc to about 8 px between copies so a point light
+// reads as one disc, not a cluster of dots; small blurs stay quick (diameter / 2).
+constexpr float lensCopySpacing = 8;
+inline float lens_copy_spacing(float cocPixels, unsigned samples) {
+    return .886f * cocPixels / std::sqrt(float(std::max(samples, 1u)));
+}
 inline unsigned lens_samples_for(float cocPixels) {
-    const float wanted = std::ceil(cocPixels * .5f);
+    const float filled = .785f * (cocPixels / lensCopySpacing) * (cocPixels / lensCopySpacing);
+    const float wanted = std::ceil(std::max(cocPixels * .5f, filled));
     return unsigned(std::clamp(wanted, float(minLensSamples), float(maxLensSamples)));
 }
 
@@ -64,17 +117,137 @@ enum class DofMode { Off, Native, Aperture };
 // Aperture: only frozen quality captures can blur (several renders per pixel).
 inline DofMode dof_mode(const DofSettings &dof, bool photoActive, bool nativeReady) {
     if (!dof.enabled || !photoActive) return DofMode::Off;
+    if (dof.method == int(DofMethod::Engine)) return DofMode::Native;
+    if (dof.method == int(DofMethod::Aperture)) return DofMode::Aperture;
     return nativeReady ? DofMode::Native : DofMode::Aperture;
 }
 
-struct LensSample { float x, y, jitterX, jitterY; };
+// rim: 0 lens centre .. 1 edge of the opening; u: the sample on the unit disc before the shape (the swirl's and cat
+// eye's acceptance); swirl samples outside the shape have |u| 1..reach.
+struct LensSample { float x, y, jitterX, jitterY, rim = 0, ux = 0, uy = 0; };
 
-// Golden-angle spiral over the lens disk (uniform area) plus an R2 sub-pixel jitter in [-0.5, 0.5).
-inline LensSample lens_sample(unsigned index, unsigned count, float radius) {
-    const float r = radius * std::sqrt((index + .5f) / count);
-    const float angle = index * 2.39996323f;
+// The swirl samples a wider opening (up to 1.8x): the frame centre keeps the unit disc, the edges accept a band
+// stretched around the centre past the normal disc (the rotating background of swirly lenses).
+inline float swirl_reach(float swirl) { return 1 + .8f * std::clamp(swirl, 0.f, 1.f); }
+
+// Distance from the centre to the edge of a bladed opening at `angle` (1 at the blade corners).
+inline float blade_radius(float angle, const BokehSettings &b) {
+    constexpr float pi = 3.14159265f;
+    const int n = std::clamp(b.blades, 5, 9);
+    const float segment = 2 * pi / n;
+    float a = std::fmod(angle - b.rotation * pi / 180, segment);
+    if (a < 0) a += segment;
+    const float polygon = std::cos(pi / n) / std::cos(a - segment / 2);
+    return polygon + (1 - polygon) * std::clamp(b.roundness, 0.f, 1.f);
+}
+
+// A star with points where the blades would have corners; the valleys sit at 0.4 (roundness 0) up to 1 (circle).
+inline float star_radius(float angle, const BokehSettings &b) {
+    constexpr float pi = 3.14159265f;
+    const int n = std::clamp(b.blades, 5, 9);
+    const float segment = 2 * pi / n, half = segment / 2;
+    float a = std::fmod(angle - b.rotation * pi / 180, segment);
+    if (a < 0) a += segment;
+    const float valley = .4f + .6f * std::clamp(b.roundness, 0.f, 1.f);
+    return valley + (1 - valley) * std::fabs(a - half) / half;
+}
+
+// Polar outline of the classic heart curve (x = 16 sin^3 t, y = 13 cos t - 5 cos 2t - 2 cos 3t - cos 4t) seen from
+// the origin, normalised to its farthest point; angle 0 points right, pi/2 up (the notch).
+inline float heart_radius(float angle) {
+    constexpr float pi = 3.14159265f;
+    constexpr int bins = 360;
+    static const auto table = [] {
+        std::array<float, bins> r{};
+        for (int i = 0; i < 4000; ++i) {
+            const float t = i * 2 * pi / 4000, s = std::sin(t);
+            const float x = 16 * s * s * s, y = 13 * std::cos(t) - 5 * std::cos(2 * t) - 2 * std::cos(3 * t) - std::cos(4 * t);
+            const int bin = int(std::floor((std::atan2(y, x) + pi) / (2 * pi) * bins)) % bins;
+            r[bin] = std::max(r[bin], std::sqrt(x * x + y * y));
+        }
+        float top = 0;
+        for (float v : r) top = std::max(top, v);
+        for (float &v : r) v /= top;
+        return r;
+    }();
+    const float position = (angle + pi) / (2 * pi) * bins;
+    const int bin = ((int(std::floor(position)) % bins) + bins) % bins;
+    return table[bin];
+}
+
+// Golden-angle spiral over the lens opening plus an R2 sub-pixel jitter in [-0.5, 0.5). The circle (and cat eye)
+// covers the disk evenly; the bubble crowds toward the rim (r = u^0.25), smooth toward the centre (u^0.8), the onion
+// pulls samples onto four rings; blades, star and heart scale the radius to their outline.
+inline LensSample shape_sample(unsigned index, unsigned count, float radius, const BokehSettings &b) {
+    constexpr float pi = 3.14159265f;
+    const float u = (index + .5f) / count, angle = index * 2.39996323f;
+    const Bokeh shape = Bokeh(b.shape);
+    float r = shape == Bokeh::Bubble ? std::pow(u, .25f) : shape == Bokeh::Smooth ? std::pow(u, .8f)
+            : std::sqrt(u);
+    if (shape == Bokeh::Onion) r += (std::round(r * 4) / 4 - r) * .6f;
+    const float rim = r;
+    if (shape == Bokeh::Blades) r *= blade_radius(angle, b);
+    if (shape == Bokeh::Star) r *= star_radius(angle, b);
+    if (shape == Bokeh::Heart) r *= heart_radius(angle - b.rotation * pi / 180); // upright in the photo (seen in game)
+    float x = r * std::cos(angle), y = r * std::sin(angle);
+    const float squeeze = std::sqrt(std::clamp(b.squeeze, 1.f, 2.f));
+    if (squeeze > 1.0001f) {
+        const float t = b.squeezeAngle * pi / 180, c = std::cos(t), s = std::sin(t);
+        const float across = (x * c + y * s) / squeeze, along = (-x * s + y * c) * squeeze; // stretch along the turned vertical
+        x = across * c - along * s;
+        y = across * s + along * c;
+    }
     const auto frac = [](double v) { return float(v - std::floor(v)); };
-    return {r * std::cos(angle), r * std::sin(angle), frac(.5 + index * .7548776662) - .5f, frac(.5 + index * .5698402910) - .5f};
+    return {radius * x, radius * y, frac(.5 + index * .7548776662) - .5f, frac(.5 + index * .5698402910) - .5f,
+            rim, rim * std::cos(angle), rim * std::sin(angle)};
+}
+
+// With swirl the first count / reach^2 samples are the bokeh shape (the frame centre uses exactly these) and the rest
+// spread evenly over the ring 1..reach outside it (only the stretched arcs at the frame edges use them).
+inline unsigned swirl_base_samples(unsigned count, float swirl) {
+    const float reach = swirl_reach(swirl);
+    return std::clamp(unsigned(std::lround(count / (reach * reach))), 1u, std::max(count, 1u));
+}
+inline LensSample lens_sample(unsigned index, unsigned count, float radius, const BokehSettings &b = {}) {
+    const unsigned base = b.swirl > 0 ? swirl_base_samples(count, b.swirl) : count;
+    if (index < base) {
+        LensSample s = shape_sample(index, base, radius, b);
+        const auto frac = [](double v) { return float(v - std::floor(v)); };
+        s.jitterX = frac(.5 + index * .7548776662) - .5f, s.jitterY = frac(.5 + index * .5698402910) - .5f;
+        return s;
+    }
+    const float reach = swirl_reach(b.swirl), j = float(index - base), n = float(count - base);
+    const float r = std::sqrt(1 + (reach * reach - 1) * (j + .5f) / n), angle = j * 2.39996323f;
+    const auto frac = [](double v) { return float(v - std::floor(v)); };
+    const float x = r * std::cos(angle), y = r * std::sin(angle);
+    return {radius * x, radius * y, frac(.5 + index * .7548776662) - .5f, frac(.5 + index * .5698402910) - .5f, 1, x, y};
+}
+
+// Highlight boost: each lens sample is brightened by 1 / (1 - s L) (L its linear luminance, s = 0.95 * highlight, so
+// white up to 20x) before the sum and the average is mapped back by 1 / (1 + s L'). The pair are inverses, so a pixel
+// that is the same in every sample (in focus) keeps its value, while blurred highlights outweigh the dark around them
+// and their bokeh stays bright. These mirror the accumulation shaders.
+inline float highlight_strength(float highlight) { return .95f * std::clamp(highlight, 0.f, 1.f); }
+inline float highlight_expand(float luminance, float s) { return 1 / (1 - s * luminance); }
+inline float highlight_compress(float luminance, float s) { return 1 / (1 + s * luminance); }
+
+// Colour fringe weights of a lens sample at `rim` (0 centre .. 1 edge): green edges drop red and blue at the rim,
+// magenta edges drop green, over the outer 15 % of the opening at full strength.
+struct ChannelWeights { float r, g, b; };
+inline ChannelWeights fringe_weights(float rim, float fringe) {
+    if (fringe == 0) return {1, 1, 1};
+    const float limit = 1 - .15f * std::min(std::fabs(fringe), 1.f);
+    const float kept = std::clamp((limit + .03f - rim) / .06f, 0.f, 1.f);
+    return fringe > 0 ? ChannelWeights{kept, 1, kept} : ChannelWeights{1, kept, 1};
+}
+
+// Shaped bokeh needs more samples for clean edges; the swirl samples a wider opening that each pixel only partly uses.
+inline unsigned bokeh_samples(unsigned samples, const BokehSettings &b) {
+    const bool shaped = Bokeh(b.shape) != Bokeh::Circle || b.squeeze > 1.01f;
+    float scale = shaped ? 1.5f : 1.f;
+    const float reach = swirl_reach(b.swirl);
+    scale *= reach * reach; // the frame centre keeps only the unit disc of the wider opening
+    return std::min(unsigned(samples * scale), maxLensSamples);
 }
 
 // Row-vector D3D matrix (clip = view * P): P[row][col] = m[row * 4 + col]. Moves the eye by (dx, dy)

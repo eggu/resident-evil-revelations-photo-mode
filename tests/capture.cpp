@@ -41,6 +41,54 @@ int main() {
     check(diff.meanError == 5 && diff.changed == 1 && diff.large == 1 && diff.maximum == 20,
           "frozen-frame metric ignores alpha and reports RGB error");
     check(frame_difference(bgra, bgra, 2).changed == 0, "identical samples have no change");
+    {
+        // The widened-cutscene line: 6 black rows in a picture are filled; a black frame or a black top band is not.
+        const unsigned w = 64, h = 64;
+        std::vector<std::uint8_t> picture(std::size_t(w) * h * 4, 100);
+        for (unsigned y = 40; y < 46; ++y) std::fill(picture.begin() + std::size_t(y) * w * 4, picture.begin() + std::size_t(y + 1) * w * 4, 0);
+        std::vector<std::uint8_t> black(picture.size(), 0), top(picture.size(), 100);
+        std::fill(top.begin(), top.begin() + std::size_t(20) * w * 4, 0);
+        unsigned bandStart = 0, bandRows = 0;
+        check(find_black_band(picture.data(), w, h, bandStart, bandRows) && bandStart == 40 && bandRows == 6 &&
+                  !find_black_band(black.data(), w, h, bandStart, bandRows),
+              "the black line probe finds the 6-row line and nothing in a black frame");
+        const unsigned filled = fill_black_bands(picture.data(), w, h);
+        check(filled == 6 && picture[std::size_t(42) * w * 4] == 100 && fill_black_bands(black.data(), w, h) == 0 &&
+                  fill_black_bands(top.data(), w, h) == 0,
+              "a thin full-width black line is filled from the rows around it; black frames and bands are left alone");
+    }
+    {
+        // A 2.35:1 cutscene on a 21:9 screen: 26 black columns at both sides; a dark scene is not a pillarbox.
+        const unsigned w = 344, h = 40;
+        std::vector<std::uint8_t> frame(std::size_t(w) * h * 4, 90);
+        for (unsigned y = 0; y < h; ++y)
+            for (unsigned x = 0; x < 26; ++x)
+                for (unsigned c = 0; c < 3; ++c) frame[(std::size_t(y) * w + x) * 4 + c] = frame[(std::size_t(y) * w + w - 1 - x) * 4 + c] = 0;
+        std::vector<std::uint8_t> dark(frame.size(), 0), plain(frame.size(), 90);
+        auto cropped = frame;
+        unsigned cw = w;
+        crop_columns(cropped, cw, h, pillarbox_width(frame.data(), w, h));
+        auto graded = frame;
+        for (std::size_t i = 0; i < graded.size(); i += 4)
+            if (!graded[i] && !graded[i + 1] && !graded[i + 2]) graded[i] = graded[i + 1] = graded[i + 2] = 14; // lifted blacks
+        check(pillarbox_width(graded.data(), w, h) == 26, "a pillarbox lifted to a flat grey by the colour grade is still found");
+        check(cutscene_pillarbox(3440, 1440) == 26 && cutscene_pillarbox(2560, 1440) == 0 && cutscene_pillarbox(3446, 1440) == 29,
+              "a cutscene's 40:17 pillarbox follows from the screen size (26 px on 3440x1440, none on 16:9)");
+        check(pillarbox_width(frame.data(), w, h) == 26 && pillarbox_width(dark.data(), w, h) == 0 &&
+                  pillarbox_width(plain.data(), w, h) == 0 && cw == w - 52 && cropped.size() == std::size_t(cw) * h * 4 && cropped[0] == 90,
+              "a cutscene pillarbox is found and cut off; a dark or full frame is left alone");
+    }
+    {
+        // 0.22.42 cutscene log: TV noise over the whole frame passes; one region far above the rest (a character) fails.
+        const unsigned px = 4953600;
+        FrameDifference noise{};
+        noise.meanError = 3.59, noise.large = 163024;
+        const std::array<double, 16> spread{3.99, 1.03, .80, 3.56, 4.36, 3.19, 3.71, 4.59, 4.93, 4.13, 4.61, 3.99, 3.45, 3.60, 3.99, 3.52};
+        auto local = spread;
+        local[5] = 30;
+        check(!stable_for_aa(noise, px) && frame_noise_only(noise, px, spread) && !frame_noise_only(noise, px, local),
+              "frame noise spread over the picture is accepted, a local change is not");
+    }
     check(stable_for_aa({}, 3440 * 1440) && !stable_for_aa(diff, 2),
           "multi-frame capture requires a stable frozen pair");
     float matrix[16]{1,0,0,0,0,1,0,0,0,0,1,-1,0,0,-1,0};
@@ -263,6 +311,16 @@ int main() {
               "the identity render passes within the frozen scene's own frame noise (2560 and 3440 wide)");
         check(!identity_matches(frame_difference(native.data(), shifted.data(), pixels), noise, pixels),
               "a projection error still fails the identity check (2560 and 3440 wide)");
+        {
+            FrameDifference cutsceneNoise{}, cutsceneIdentity{};
+            cutsceneNoise.meanError = .680, cutsceneNoise.large = 939;
+            cutsceneIdentity.meanError = 1.393, cutsceneIdentity.large = 900;
+            check(identity_matches(cutsceneIdentity, cutsceneNoise, 4878720), "a noisy cutscene identity passes (0.22.50 log)");
+            FrameDifference sparkle{}, sparkleIdentity{};
+            sparkle.meanError = 2.483, sparkle.large = 9966;
+            sparkleIdentity.meanError = 2.722, sparkleIdentity.large = 120000;
+            check(identity_matches(sparkleIdentity, sparkle, 4878720), "a cutscene with more noise sparkles in the identity render passes (0.22.52 log)");
+        }
         check(identity_matches(frame_difference(native.data(), native.data(), pixels), FrameDifference{}, pixels),
               "a noiseless identity passes");
         // HUD: a 200x60 block in the bottom-left cell, drawn over the scene.
@@ -300,5 +358,17 @@ int main() {
         check(calibrated_estimate(6000, 5000, 15000) == 18000 && calibrated_estimate(6000, 5000, 100000) == 24000 &&
               calibrated_estimate(6000, 0, 0) == 6000, "the last measured capture corrects the estimate within 0.5x to 4x");
     }
-    std::puts("63 checks passed");
+    {
+        const auto whole = tile_window(grid_layout(1920, 1080, 1), 0);
+        const auto l = grid_layout(1920, 1080, 2);
+        const auto first = tile_window(l, 0), last = tile_window(l, l.count() - 1);
+        check(whole.x == 0 && whole.y == 0 && whole.w == 1 && whole.h == 1 && first.x < .01f && first.y < .01f &&
+              first.w > .4f && first.w < .7f && last.x + last.w > .99f && last.y + last.h > .99f,
+              "a tile window places each tile inside the whole picture (the swirl centre is the picture's)");
+        const auto crop = photo_frame(frame_layout(3440, 1440, 1, 640, 0, 2160, 1440, 0)), full = photo_frame(grid_layout(1920, 1080, 2));
+        check(std::fabs(crop.x - 640.f / 3440) < 1e-4f && std::fabs(crop.w - 2160.f / 3440) < 1e-4f && crop.y == 0 && crop.h == 1 &&
+                  full.x == 0 && full.w == 1,
+              "the photo frame of a 3:2 crop on a 21:9 screen is its own part of the picture (swirl strength follows the photo)");
+    }
+    std::puts("64 checks passed");
 }

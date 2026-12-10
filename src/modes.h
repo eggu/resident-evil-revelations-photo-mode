@@ -29,6 +29,20 @@ inline View camera_command(View view, CameraCommand command) {
     }
     return view;
 }
+// [UI] AutoFreeze / AutoFreeCamera: opening the panel freezes the world and starts the free camera; closing it
+// undoes only what the opening did. A freeze or photo camera already on stays as it is.
+struct PanelAuto { bool froze = false, freed = false; };
+struct PanelAutoRequest { bool freeze = false, free = false, release = false; };
+inline PanelAutoRequest panel_auto(bool opening, bool autoFreeze, bool autoFree, bool frozen, View view, PanelAuto &state) {
+    if (opening) {
+        state = {autoFreeze && !frozen, autoFree && view == View::Native};
+        return {state.froze, state.freed, false};
+    }
+    // Release outranks a still pending free request, so the camera cannot start after the panel closed.
+    const PanelAutoRequest close{state.froze && frozen, false, state.freed};
+    state = {};
+    return close;
+}
 // Inputs of one camera update, first match wins (keys, panel, pad).
 inline CameraCommand camera_command_for(bool release, bool cycle, bool freePressed, bool fixedPressed, bool rightDrag) {
     if (release) return CameraCommand::Release;
@@ -60,7 +74,8 @@ inline uint32_t hud_line_to_keep(int line, bool allHudUnits, bool mercenaries = 
 
 // "Hide HUD" (and photos) hide every interface unit (uId*: cockpit, minimap, weapon slots, sub screen,
 // scope, messages and prompts, The Mercenaries UI) for the draw only; their updates keep running.
-inline bool hud_hidden_unit(std::string_view name) { return name.substr(0, 3) == "uId"; }
+// uMessage draws message windows and cutscene subtitles (otherwise repeated in every tile of a tiled photo).
+inline bool hud_hidden_unit(std::string_view name) { return name.substr(0, 3) == "uId" || name == "uMessage"; }
 
 // 0x9e16a0 sets its pause flag (+0x31) when any stop source holds line 22 (0x400000), which hides the
 // cockpit. During the photo freeze only the game's own stop sources (its menus, inventory, events)
@@ -186,9 +201,14 @@ constexpr uint32_t hudStop = 0x02000000;
 constexpr uint32_t photoWorldStop = nativeWorldStop & ~(cameraStop | hudStop);
 static_assert(photoWorldStop == PHOTO_WORLD_STOP_MASK);
 static_assert(~cameraStop == PHOTO_KEEP_CAMERA_MASK);
+// The game's own pause leaves line 3 (uScrModel, uModelSky: flags, sky and other animated scenery) and line 17
+// (uChainEx, uBioEffect: chains, cloth, particles) running. The photo freeze stops the scenery line; the chain line only
+// while a quality capture renders (its frames must match), since posed characters need their chains to follow.
+constexpr uint32_t sceneryStop = 1u << 3;
+constexpr uint32_t chainEffectStop = 1u << 17;
 struct FreezeMasks { uint32_t orMask, andMask; };
-inline FreezeMasks freeze_masks(uint32_t keepRunning) {
-    return {photoWorldStop & ~keepRunning, ~(cameraStop | keepRunning)};
+inline FreezeMasks freeze_masks(uint32_t keepRunning, bool stillCapture = false) {
+    return {(photoWorldStop | sceneryStop | (stillCapture ? chainEffectStop : 0)) & ~keepRunning, ~(cameraStop | keepRunning)};
 }
 
 constexpr uint32_t world_stop_mask(uint32_t nativeMask, bool frozen) {
@@ -199,6 +219,35 @@ constexpr uint32_t nativePauseMenu = 0x1000;
 constexpr uint32_t nativePauseSimulation = 0x800;
 constexpr uint32_t loading = 0x20; // Set by chapter entry at 0x727256 and cleared at 0x71574e.
 constexpr uint32_t sceneTransition = 0x78114600; // camera/simple events, restart, title, room jump, death/events
+// In-engine cutscene (sEventPlayer, tested at 0x7453f5). The photo camera runs through it on the cutscene's
+// uMotionCamera; the session ends once when a cutscene starts or ends. The freeze needs [Debug] CutsceneFreeze.
+constexpr uint32_t cutscene = 0x10000000;
+constexpr uint32_t cameraTransition = sceneTransition & ~cutscene;
+constexpr bool cutscene_changed(uint32_t before, uint32_t now) { return ((before ^ now) & cutscene) != 0; }
+constexpr uint32_t freeze_transition(bool cutsceneFreeze) { return cutsceneFreeze ? cameraTransition : sceneTransition; }
+// Cutscene freeze. The cutscene time is the wall-clock time of its voice stream (0x63f4a0: timeGetTime - stream+0x44),
+// not the unit stop lines. Start pauses the stream (engine Pause), Keep holds the time each frame, Resume plays it
+// again. Stream wrapper states: 4 playing, 5 pausing, 6 paused.
+// Cutscene player (scheduler cutscenes): frames at 30 per second, seeking clamped to the scene's length (0 unknown).
+constexpr float cutsceneFps = 30;
+constexpr float cutscene_time(float frame) { return frame / cutsceneFps; }
+constexpr float cutscene_seek(float frame, float delta, unsigned length) {
+    const float to = frame + delta < 0 ? 0 : frame + delta;
+    return length && to > float(length) ? float(length) : to;
+}
+// The voices cannot follow a frozen or slowed scene: they pause, and are dropped when the scene moves on without them.
+enum class CutsceneAudio { Play, Pause };
+constexpr CutsceneAudio cutscene_audio(bool frozen, float speed) {
+    return frozen || speed != 1 ? CutsceneAudio::Pause : CutsceneAudio::Play;
+}
+enum class HoldStep { None, Start, Keep, Resume, Wait, Drop };
+constexpr HoldStep cutscene_hold_step(bool active, bool freezeWanted, bool streamValid, int state, unsigned waitedMs) {
+    if (!streamValid) return active ? HoldStep::Drop : HoldStep::None;
+    if (!active) return freezeWanted && state == 4 ? HoldStep::Start : HoldStep::None;
+    if (freezeWanted) return HoldStep::Keep;
+    if (state == 6) return HoldStep::Resume;
+    return state == 5 && waitedMs < 2000 ? HoldStep::Wait : HoldStep::Drop;
+}
 
 constexpr bool camera_handoff(bool primary, bool hasCamera, bool changed, bool samePlayer) {
     return primary && hasCamera && changed && samePlayer;
@@ -210,7 +259,7 @@ constexpr SessionEnd session_end(uint32_t status, uint32_t system, bool closing,
                                  bool cameraFresh, bool frozen, bool localCameraValid) {
     if (closing) return SessionEnd::Shutdown;
     if (system & loading) return SessionEnd::Loading;
-    if (status & sceneTransition) return SessionEnd::Transition;
+    if (status & cameraTransition) return SessionEnd::Transition;
     if (changed) return SessionEnd::CameraChanged;
     if (!alive) return SessionEnd::PawnDied;
     if ((frozen && !localCameraValid) || (!frozen && !cameraFresh && !(status & nativePauseMenu)))
@@ -221,12 +270,12 @@ constexpr SessionEnd session_end(uint32_t status, uint32_t system, bool closing,
 enum class Unavailable { None, Signature, Hooks, PauseMenu, NoCamera, SoloOnly, Scene };
 
 constexpr Unavailable unavailable(Unavailable install, bool camera, bool freeze, bool solo,
-                                  uint32_t status, uint32_t system) {
+                                  uint32_t status, uint32_t system, bool cutsceneFreeze = false) {
     if (install != Unavailable::None) return install;
     if (status & nativePauseMenu) return Unavailable::PauseMenu;
     if (!camera) return Unavailable::NoCamera;
     if (freeze && !solo) return Unavailable::SoloOnly;
-    if (freeze && ((status & (nativePauseSimulation | sceneTransition)) || (system & loading)))
+    if (freeze && ((status & (nativePauseSimulation | freeze_transition(cutsceneFreeze))) || (system & loading)))
         return Unavailable::Scene;
     return Unavailable::None;
 }
@@ -260,13 +309,13 @@ constexpr bool joke_chair_ride(int chapter, uintptr_t action) {
     return chapter == jokeChairChapter && action == jokeChairAction;
 }
 
-inline bool can_freeze(bool recentGameplay, bool solo, uint32_t status) {
-    return recentGameplay && solo && !(status & (nativePauseMenu | nativePauseSimulation | sceneTransition));
+inline bool can_freeze(bool recentGameplay, bool solo, uint32_t status, bool cutsceneFreeze = false) {
+    return recentGameplay && solo && !(status & (nativePauseMenu | nativePauseSimulation | freeze_transition(cutsceneFreeze)));
 }
 
 inline bool update_freeze(bool frozen, bool toggle, bool recentGameplay, bool solo,
-                          uint32_t status, uint32_t systemFlags) {
-    if ((systemFlags & loading) || !can_freeze(frozen || recentGameplay, solo, status)) return false;
+                          uint32_t status, uint32_t systemFlags, bool cutsceneFreeze = false) {
+    if ((systemFlags & loading) || !can_freeze(frozen || recentGameplay, solo, status, cutsceneFreeze)) return false;
     return frozen != toggle;
 }
 

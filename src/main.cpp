@@ -24,8 +24,9 @@
 #include "modes.h"
 #include "panel.h"
 #include "panel_internal.h"
+#include "perf.h"
 
-extern const char *const kVersion = "0.2.0";
+extern const char *const kVersion = "0.3.0";
 static char iniPath[MAX_PATH], logPath[MAX_PATH];
 static std::atomic<bool> verboseLog{};
 
@@ -102,6 +103,14 @@ static void load_settings() {
     if (minFov < maxFov) settings.minFov = minFov, settings.maxFov = maxFov;
     showFrozenHud = GetPrivateProfileIntA("UI", "ShowHUD", 0, iniPath) != 0;
     verboseLog.store(GetPrivateProfileIntA("Debug", "VerboseLog", 0, iniPath) != 0);
+    // [Debug] PerfLog=1: "perf" and "perf_state" lines every 10 s (perf.h).
+    perf::enabled = GetPrivateProfileIntA("Debug", "PerfLog", 0, iniPath) != 0;
+    if (perf::enabled) {
+        HMODULE self = nullptr;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(&perf::moduleBase), &self))
+            perf::moduleBase = uintptr_t(self);
+    }
 }
 static photo::TileSettings read_capture_settings() {
     photo::TileSettings s;
@@ -140,6 +149,8 @@ static panel::PanelLayout read_layout() {
     l.shutter = read_int("UI", "ShutterSound", 1, 0, 1);
     l.shutterVolume = read_int("UI", "ShutterVolume", 60, 0, 100);
     l.shutterKind = read_int("UI", "ShutterKind", 0, 0, 1);
+    l.autoFreeze = read_int("UI", "AutoFreeze", 0, 0, 1);
+    l.autoFree = read_int("UI", "AutoFreeCamera", 0, 0, 1);
     return l;
 }
 static photo::DofSettings read_dof() {
@@ -147,10 +158,18 @@ static photo::DofSettings read_dof() {
     d.focus = read_setting("Focus", d.focus, photo::minFocus, photo::maxFocus, "DOF");
     d.fNumber = read_setting("FNumber", d.fNumber, photo::minFNumber, photo::maxFNumber, "DOF");
     d.boost = read_setting("BlurMultiplier", d.boost, 0, photo::maxBoost, "DOF");
-    d.nearRange = read_setting("NearRange", d.nearRange, 1, 30000, "DOF");
-    d.farRange = read_setting("FarRange", d.farRange, 1, 30000, "DOF");
     d.focusMode = read_int("DOF", "FocusMode", d.focusMode, 0, 2);
     d.trackPoint = read_int("DOF", "TrackPoint", d.trackPoint, 0, 3);
+    d.method = read_int("DOF", "Method", 0, 0, 2);
+    d.bokeh.shape = read_int("DOF", "BokehShape", 0, 0, 7);
+    d.bokeh.blades = read_int("DOF", "Blades", 5, 5, 9);
+    d.bokeh.rotation = read_setting("BladeRotation", 0, 0, 360, "DOF");
+    d.bokeh.roundness = read_setting("BladeRoundness", 0, 0, 1, "DOF");
+    d.bokeh.squeeze = read_setting("Anamorphic", 1, 1, 2, "DOF");
+    d.bokeh.squeezeAngle = read_setting("AnamorphicAngle", 0, 0, 180, "DOF");
+    d.bokeh.fringe = read_setting("Fringe", 0, -1, 1, "DOF");
+    d.bokeh.swirl = read_setting("Swirl", 0, 0, 1, "DOF");
+    d.bokeh.highlight = read_setting("HighlightBoost", 0, 0, 1, "DOF");
     return d;
 }
 
@@ -184,12 +203,13 @@ static bool input_captured(bool mouse) {
     return captureInput.load() && view.load() == photo::View::Free;
 }
 
-// The game reads keyboard and mouse through DirectInput 8 (one device vtable for both). The free camera takes them;
-// the open panel takes them while the cursor is over it or a text field is typed in.
+// The game reads keyboard and mouse through DirectInput 8. The free camera takes them; the open panel takes them
+// while the cursor is over it or a text field is typed in. Windows shares one device vtable; Wine gives the keyboard
+// and the mouse their own, so each distinct GetDeviceState / GetDeviceData is hooked with its own original.
 typedef HRESULT(WINAPI *StateFn)(IDirectInputDevice8A *, DWORD, LPVOID);
 typedef HRESULT(WINAPI *DataFn)(IDirectInputDevice8A *, DWORD, LPDIDEVICEOBJECTDATA, LPDWORD, DWORD);
-static StateFn originalState;
-static DataFn originalData;
+static StateFn originalState[2];
+static DataFn originalData[2];
 static bool is_mouse(IDirectInputDevice8A *device) {
     static IDirectInputDevice8A *known[8];
     static bool mouse[8];
@@ -208,8 +228,8 @@ static void add_mouse(LONG x, LONG y, LONG z) {
     if (route.look) mouseX += std::clamp<LONG>(x, -2048, 2048), mouseY += std::clamp<LONG>(y, -2048, 2048);
     if (route.wheel) wheelDelta += std::clamp<LONG>(z, -1200, 1200);
 }
-static HRESULT WINAPI input_state(IDirectInputDevice8A *d, DWORD size, LPVOID data) {
-    const HRESULT hr = originalState(d, size, data);
+template<unsigned I> HRESULT WINAPI input_state(IDirectInputDevice8A *d, DWORD size, LPVOID data) {
+    const HRESULT hr = originalState[I](d, size, data);
     if (FAILED(hr) || !data) return hr;
     const bool mouse = size != 256 && is_mouse(d); // 256 bytes: a keyboard; DIMOUSESTATE(2) is 16 or 20
     if (mouse && size >= sizeof(DIMOUSESTATE)) {
@@ -219,8 +239,9 @@ static HRESULT WINAPI input_state(IDirectInputDevice8A *d, DWORD size, LPVOID da
     if (input_captured(mouse)) memset(data, 0, size);
     return hr;
 }
-static HRESULT WINAPI input_data(IDirectInputDevice8A *d, DWORD size, LPDIDEVICEOBJECTDATA data, LPDWORD count, DWORD flags) {
-    const HRESULT hr = originalData(d, size, data, count, flags);
+template<unsigned I>
+HRESULT WINAPI input_data(IDirectInputDevice8A *d, DWORD size, LPDIDEVICEOBJECTDATA data, LPDWORD count, DWORD flags) {
+    const HRESULT hr = originalData[I](d, size, data, count, flags);
     if (FAILED(hr) || !count) return hr;
     const bool mouse = is_mouse(d);
     if (mouse && data && size >= sizeof(DIDEVICEOBJECTDATA) && !(flags & DIGDD_PEEK))
@@ -240,11 +261,16 @@ static bool install_input() {
     bool okay = SUCCEEDED(di->CreateDevice(GUID_SysKeyboard, &keyboard, nullptr)) && SUCCEEDED(di->CreateDevice(GUID_SysMouse, &mouse, nullptr));
     if (okay) {
         void **k = *(void ***)keyboard, **m = *(void ***)mouse;
-        okay = k[9] == m[9] && k[10] == m[10];
-        if (!okay) log("Keyboard and mouse DirectInput functions differ; input capture disabled");
-        okay = okay && MH_CreateHook(k[9], (void *)input_state, (void **)&originalState) == MH_OK &&
-               MH_CreateHook(k[10], (void *)input_data, (void **)&originalData) == MH_OK &&
+        const bool shared = k[9] == m[9] && k[10] == m[10];
+        okay = MH_CreateHook(k[9], (void *)input_state<0>, (void **)&originalState[0]) == MH_OK &&
+               MH_CreateHook(k[10], (void *)input_data<0>, (void **)&originalData[0]) == MH_OK &&
                MH_QueueEnableHook(k[9]) == MH_OK && MH_QueueEnableHook(k[10]) == MH_OK;
+        if (okay && !shared)
+            okay = (m[9] == k[9] || (MH_CreateHook(m[9], (void *)input_state<1>, (void **)&originalState[1]) == MH_OK &&
+                                     MH_QueueEnableHook(m[9]) == MH_OK)) &&
+                   (m[10] == k[10] || (MH_CreateHook(m[10], (void *)input_data<1>, (void **)&originalData[1]) == MH_OK &&
+                                       MH_QueueEnableHook(m[10]) == MH_OK));
+        log("DirectInput keyboard and mouse %s", shared ? "share their functions" : "have their own functions (both hooked)");
     }
     if (keyboard) keyboard->Release();
     if (mouse) mouse->Release();
@@ -624,6 +650,7 @@ void save_panel_layout(const PanelLayout &layout) {
         {"Sections", layout.sections}, {"Status", layout.status}, {"StatusCorner", layout.statusCorner},
         {"StatusAlpha", layout.statusAlpha}, {"LiveDOF", layout.liveDof}, {"DOFPreviewDelayMs", layout.dofDelayMs},
         {"ShutterSound", layout.shutter}, {"ShutterVolume", layout.shutterVolume}, {"ShutterKind", layout.shutterKind},
+        {"AutoFreeze", layout.autoFreeze}, {"AutoFreeCamera", layout.autoFree},
     };
     // Only keys whose value changed since the last successful write (each write rewrites the whole INI).
     static int written[std::size(entries)];
@@ -651,8 +678,12 @@ bool save_capture_settings(const photo::TileSettings &s) {
 }
 bool save_dof(const photo::DofSettings &d) {
     const struct { const char *key; float value; } entries[] = {
-        {"Focus", d.focus}, {"FNumber", d.fNumber}, {"BlurMultiplier", d.boost}, {"NearRange", d.nearRange},
-        {"FarRange", d.farRange}, {"FocusMode", float(d.focusMode)}, {"TrackPoint", float(d.trackPoint)},
+        {"Focus", d.focus}, {"FNumber", d.fNumber}, {"BlurMultiplier", d.boost},
+        {"FocusMode", float(d.focusMode)}, {"TrackPoint", float(d.trackPoint)},
+        {"Method", float(d.method)}, {"BokehShape", float(d.bokeh.shape)}, {"Blades", float(d.bokeh.blades)},
+        {"BladeRotation", d.bokeh.rotation}, {"BladeRoundness", d.bokeh.roundness}, {"Anamorphic", d.bokeh.squeeze},
+        {"AnamorphicAngle", d.bokeh.squeezeAngle}, {"Fringe", d.bokeh.fringe}, {"Swirl", d.bokeh.swirl},
+        {"HighlightBoost", d.bokeh.highlight},
     };
     for (const auto &entry : entries) write_float("DOF", entry.key, entry.value);
     return true;
@@ -816,10 +847,36 @@ unsigned engine_filters(EngineFilter *out, unsigned max) {
     return count;
 }
 bool set_unit_drawn(void *unit, bool drawn) { return engine::set_unit_drawn(unit, drawn); }
+photo::Placement placement(bool partner) { return engine::placement(partner); }
+void request_placement(bool partner, const photo::Placement &p) { engine::set_placement(partner, p); }
+// ponytail: RE Revelations plays its story cutscenes as WMV movies (nativePC/demo/d3); the event schedulers found in
+// stages only loop scenery (2026-12-10 log), so the RE5 cutscene player, widening and black line probe stay inert.
+void cutscene_seek(float) {}
+void cutscene_speed(float) {}
+bool scene_in_cutscene() { return false; }
+bool cutscene_widened() { return false; }
+unsigned probe_classes(ProbeClass *, unsigned) { return 0; }
+void keep_hidden_while_widened(void *) {}
+void set_probe_hide_layouts(bool, bool) {}
+// Depth in the view the game renders with (the photo camera's while it drives the viewport). Clip W is +-view z.
+bool rendered_view_depth(const float *world, float &depth) {
+    float m[16];
+    if (!game::rendered_view(m)) return false;
+    depth = std::fabs(world[0] * m[2] + world[1] * m[6] + world[2] * m[10] + m[14]);
+    return std::isfinite(depth);
+}
 bool character_point(bool partner, bool eyes, float *out, float *facingYaw) {
     return engine::character_point(partner, eyes, out, facingYaw);
 }
-__attribute__((noinline)) bool memory_readable(const void *p, size_t size) {
+// Units are checked several times a frame (render skips, Lock-On joints, placement). A VirtualQuery each time is what
+// took RE5 Photo Mode from 120 to 7 fps with the HUD hidden; a guarded read (IsBadReadPtr: touch each page, catch the
+// fault) costs nanoseconds when it succeeds. No region cache: the game frees memory between checks. The game image is
+// only asked about, never touched.
+static bool readable_unchecked(const void *p, size_t size) {
+    constexpr uintptr_t exeBegin = 0x400000, exeEnd = 0x400000 + 0xe1a000;
+    const uintptr_t at = uintptr_t(p);
+    if (at < 0x10000 || at + size < at) return false;
+    if (at >= exeEnd || at + size <= exeBegin) return !IsBadReadPtr(p, size);
     MEMORY_BASIC_INFORMATION info;
     const auto *begin = static_cast<const BYTE *>(p);
     while (size) {
@@ -831,6 +888,16 @@ __attribute__((noinline)) bool memory_readable(const void *p, size_t size) {
         size -= span;
     }
     return true;
+}
+// Not inlined, so that the return address names the call site ([Debug] PerfLog counts calls by site).
+__attribute__((noinline)) bool memory_readable(const void *p, size_t size) {
+    const bool ok = readable_unchecked(p, size);
+    if (perf::enabled) {
+        ++perf::counters.reads;
+        perf::counters.fails += !ok;
+        perf::readableCallers.add(uint32_t(uintptr_t(__builtin_return_address(0)) - perf::moduleBase));
+    }
+    return ok;
 }
 void device_reset() {}
 void log_line(const char *message) { log("%s", message); }
@@ -878,6 +945,35 @@ static bool replace_slot(void **slot, void *expected, void *next) {
     VirtualProtect(slot, sizeof(void *), old, &ignored);
     return okay;
 }
+// [Debug] PerfLog: one frame of the 10 s window and the two report lines when it is over (render thread, at Present).
+static void perf_frame() {
+    const int64_t now = perf::now(), hz = perf::hz();
+    perf::frames.tick(now, hz);
+    perf::states.add({frozen, hudHidden.load(), selfHidden.load(), partnerHidden.load(),
+                      selfWeaponHidden.load() || partnerWeaponHidden.load(), false, false, panel::panel_open(),
+                      unsigned(view.load())});
+    if (!perf::frames.due(now, hz)) return;
+    const auto &p = perf::parts;
+    const perf::NamedPart parts[] = {{"game_tick", &p.pose},        {"render_skip", &p.renderUnits},
+                                     {"frame_update", &p.frame},    {"before_present", &p.beforePresent},
+                                     {"capture", &p.capture},       {"grade", &p.grade},
+                                     {"lens", &p.lens},             {"present", &p.present},
+                                     {"panel_draw", &p.panelDraw}};
+    static char line[2600], state[400];
+    size_t at = perf::format_perf(line, sizeof line, perf::frames, now, hz, parts, std::size(parts), {"native", &p.native},
+                                  nullptr, 0, 0, perf::counters.reads, perf::counters.fails);
+    const double span = perf::frames.seconds(now, hz);
+    perf::format_callers(line + at, sizeof line - at, perf::readableCallers, 8, span);
+    perf::format_state(state, sizeof state, perf::states, span);
+    log("%s", line);
+    log("%s", state);
+    perf::parts = {};
+    perf::counters = {};
+    perf::readableCallers.reset();
+    perf::states = {};
+    perf::frames = {};
+    perf::frames.tick(now, hz);
+}
 static bool calling, deviceReady;
 static wchar_t captureFolder[MAX_PATH];
 static HRESULT WINAPI present(IDirect3DDevice9 *device, const RECT *src, const RECT *dst, HWND window, const RGNDATA *dirty) {
@@ -894,7 +990,11 @@ static HRESULT WINAPI present(IDirect3DDevice9 *device, const RECT *src, const R
         // The Pictures folder lookup calls the shell: here, not under the loader lock of DllMain.
         panel::configure_capture(keys[photo::key_index("Capture")], captureFolder, read_capture_settings(), read_layout());
     }
-    frame_update();
+    if (perf::enabled) perf_frame();
+    {
+        PERF_SCOPE(perf::parts.frame);
+        frame_update();
+    }
     panel::present_frame(device);
     publish_hidden();
     const HRESULT hr = call(outerNext ? outerNext : innerNext, device, src, dst, window, dirty);

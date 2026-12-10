@@ -1,4 +1,5 @@
 #pragma once
+#include <cstring>
 #include <cstdlib>
 #include <vector>
 #include <cstddef>
@@ -23,6 +24,114 @@ constexpr FrameExtent scene_extent(FrameExtent surface, FrameExtent mode) {
         surface.width - mode.width <= windowPadding && surface.height - mode.height <= windowPadding)
         return mode;
     return surface;
+}
+
+// Pillarbox of a frame (BGRA): cutscenes render at most 40:17 (2.35:1), leaving equal bars at both sides of a wider
+// screen (26 px each on 3440x1440) that every tile would repeat at its own edges. The bars are black, or one flat dark
+// colour once the colour grade has run over the frame (0.22.55: lifted blacks hid them from an exact-zero test).
+// Returns the bar width when both sides have 2..width/8 columns of that one flat colour (every channel within 3 of
+// the corner pixel in every sampled row, 48 or darker) and the next column is not the same flat colour, else 0.
+inline unsigned pillarbox_width(const std::uint8_t *bgra, unsigned width, unsigned height) {
+    if (!bgra || width < 64 || height < 8) return 0;
+    const auto *corner = bgra;
+    if (corner[0] > 48 || corner[1] > 48 || corner[2] > 48) return 0;
+    const auto near_bar = [&](const std::uint8_t *p) {
+        for (unsigned c = 0; c < 3; ++c)
+            if ((p[c] > corner[c] ? p[c] - corner[c] : corner[c] - p[c]) > 3) return false;
+        return true;
+    };
+    const auto column_bar = [&](unsigned x) {
+        for (unsigned y = 0; y < height; y += 4)
+            if (!near_bar(bgra + (std::size_t(y) * width + x) * 4)) return false;
+        return true;
+    };
+    unsigned left = 0, right = 0;
+    while (left < width / 8 && column_bar(left)) ++left;
+    while (right < width / 8 && column_bar(width - 1 - right)) ++right;
+    if (left < 2 || left >= width / 8 || (left > right ? left - right : right - left) > 1) return 0;
+    return std::min(left, right);
+}
+
+// Cutscenes render at most 40:17: on a wider screen the bars are half the extra width (26 px on 3440x1440).
+inline unsigned cutscene_pillarbox(unsigned width, unsigned height) {
+    const unsigned rendered = unsigned((std::uint64_t(height) * 40 + 8) / 17);
+    return width > rendered + 2 ? (width - rendered) / 2 : 0;
+}
+
+// Mean of the outermost columns (BGRA, both sides), to confirm that computed bars are really dark.
+inline double edge_columns_mean(const std::uint8_t *bgra, unsigned width, unsigned height) {
+    if (!bgra || !width || !height) return 255;
+    double sum = 0;
+    unsigned n = 0;
+    for (unsigned y = 0; y < height; y += 4)
+        for (unsigned x : {0u, width - 1}) {
+            const auto *p = bgra + (std::size_t(y) * width + x) * 4;
+            sum += (p[0] + p[1] + p[2]) / 3.0;
+            ++n;
+        }
+    return sum / n;
+}
+
+// The first thin band (1..8 rows) of full-width pure black rows with picture above and below: start row and count.
+inline bool find_black_band(const std::uint8_t *bgra, unsigned width, unsigned height, unsigned &start, unsigned &count) {
+    if (!bgra || width < 16 || height < 16) return false;
+    const auto row_black = [&](unsigned y) {
+        const auto *row = bgra + std::size_t(y) * width * 4;
+        for (unsigned x = 0; x < width; ++x)
+            if (row[x * 4] || row[x * 4 + 1] || row[x * 4 + 2]) return false;
+        return true;
+    };
+    for (unsigned y = 1; y + 1 < height; ++y) {
+        if (!row_black(y) || row_black(y - 1)) continue;
+        unsigned end = y;
+        while (end < height && end - y < 9 && row_black(end)) ++end;
+        if (end < height && end - y <= 8) {
+            start = y, count = end - y;
+            return true;
+        }
+        y = end;
+    }
+    return false;
+}
+
+// A thin band of rows that are pure black across the whole width with picture above and below (the 6-row line a
+// widened cutscene left at its old area height, 0.22.61): each such band of 1..8 rows is filled by blending the
+// rows around it. Returns the number of rows filled.
+inline unsigned fill_black_bands(std::uint8_t *bgra, unsigned width, unsigned height) {
+    if (!bgra || width < 16 || height < 16) return 0;
+    const auto row_black = [&](unsigned y) {
+        const auto *row = bgra + std::size_t(y) * width * 4;
+        for (unsigned x = 0; x < width; ++x)
+            if (row[x * 4] || row[x * 4 + 1] || row[x * 4 + 2]) return false;
+        return true;
+    };
+    unsigned filled = 0;
+    for (unsigned y = 1; y + 1 < height; ++y) {
+        if (!row_black(y) || row_black(y - 1)) continue;
+        unsigned end = y;
+        while (end < height && end - y < 9 && row_black(end)) ++end;
+        if (end >= height || end - y > 8) { y = end; continue; }
+        const auto *above = bgra + std::size_t(y - 1) * width * 4, *below = bgra + std::size_t(end) * width * 4;
+        for (unsigned r = y; r < end; ++r) {
+            const float t = float(r - y + 1) / float(end - y + 1);
+            auto *row = bgra + std::size_t(r) * width * 4;
+            for (unsigned i = 0; i < width * 4; ++i)
+                row[i] = std::uint8_t(std::lround(above[i] + (below[i] - above[i]) * t));
+        }
+        filled += end - y;
+        y = end;
+    }
+    return filled;
+}
+
+// The frame without `bar` columns at both sides.
+inline void crop_columns(std::vector<std::uint8_t> &bgra, unsigned &width, unsigned height, unsigned bar) {
+    if (!bar || 2 * bar >= width || bgra.size() < std::size_t(width) * height * 4) return;
+    const unsigned inner = width - 2 * bar;
+    for (unsigned y = 0; y < height; ++y)
+        std::memmove(bgra.data() + std::size_t(y) * inner * 4, bgra.data() + (std::size_t(y) * width + bar) * 4, std::size_t(inner) * 4);
+    bgra.resize(std::size_t(inner) * height * 4);
+    width = inner;
 }
 
 enum class CaptureFrame { Idle, Arm, Read, Cancel };
@@ -65,7 +174,17 @@ inline FrameDifference frame_difference(const std::uint8_t *first, const std::ui
 }
 
 inline bool stable_for_aa(const FrameDifference &diff, unsigned pixels) {
-    return pixels && diff.meanError <= 1.5 && double(diff.large) / pixels <= .02;
+    return pixels && diff.meanError <= 2 && double(diff.large) / pixels <= .03;
+}
+
+// Frame noise (a cutscene's TV noise filter, film grain): small differences spread over the whole frame. The combined
+// renders average it away, so it is accepted up to a mean of 8 with no 4x4 cell above 12 and up to 8 % of pixels
+// changed by more than 12; a moving object or character shows as a few cells far above the rest and is still refused.
+inline bool frame_noise_only(const FrameDifference &diff, unsigned pixels, const std::array<double, 16> &cells) {
+    if (!pixels || diff.meanError > 8 || double(diff.large) / pixels > .08) return false;
+    for (double cell : cells)
+        if (cell > 12) return false;
+    return true;
 }
 
 // A photo uses the on-screen HUD visibility. Renders that are
@@ -91,8 +210,13 @@ inline std::array<double, 16> grid_errors(const std::uint8_t *a, const std::uint
 // differ by (the frozen scene's own frame-to-frame noise): a projection error adds to that noise.
 inline bool identity_matches(const FrameDifference &identity, const FrameDifference &noise, unsigned pixels) {
     if (!pixels) return false;
-    const double allowed = std::max(.25, noise.meanError * 1.5 + .25);
-    const double largeAllowed = std::max(.002, 1.5 * noise.large / double(pixels) + .002);
+    // Twice the two-frame noise: in a cutscene with TV noise two noisy frames differ by 0.7 to 1.1 in one probe and
+    // 1.4 to 1.9 in the next (0.22.48/0.22.50 logs), while a projection error stays far above.
+    const double allowed = std::max(.5, noise.meanError * 2.5 + .5);
+    // Sparkling noise (a cutscene's TV noise) changes how many pixels jump by more than 12 from one frame to the
+    // next (0.2 % to 3.6 % in the logs): a noisy scene accepts up to the 8 % of frame_noise_only.
+    const double noisyScene = noise.meanError > 1 ? .08 : 0;
+    const double largeAllowed = std::max({.004, 2 * noise.large / double(pixels) + .004, noisyScene});
     return identity.meanError <= allowed && identity.large / double(pixels) <= largeAllowed;
 }
 

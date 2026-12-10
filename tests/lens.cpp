@@ -64,6 +64,97 @@ int main() {
     }
     check(maximum <= 6 && std::fabs(sumX / 32) < .6f && std::fabs(sumY / 32) < .6f,
           "lens samples cover the disk around the centre");
+    {
+        // Bokeh shapes (Lightroom Lens Blur: circle, bubble, blades, ring) plus an anamorphic squeeze.
+        const auto radiusOf = [](const LensSample &s) { return std::sqrt(s.x * s.x + s.y * s.y); };
+        BokehSettings blades{int(Bokeh::Blades), 5, 0, 0, 1}, bubble{int(Bokeh::Bubble)};
+        bool insidePolygon = true, corner = false;
+        float circleMean = 0, bubbleMean = 0;
+        for (unsigned i = 0; i < 64; ++i) {
+            const auto p = lens_sample(i, 64, 1, blades);
+            const float angle = std::atan2(p.y, p.x);
+            insidePolygon &= radiusOf(p) <= blade_radius(angle, blades) + 1e-4f;
+            corner |= radiusOf(p) > .9f;
+            circleMean += radiusOf(lens_sample(i, 64, 1));
+            bubbleMean += radiusOf(lens_sample(i, 64, 1, bubble));
+        }
+        check(insidePolygon && corner && blade_radius(0, blades) == 1 && std::fabs(blade_radius(3.14159265f / 5, blades) - std::cos(3.14159265f / 5)) < 1e-4f,
+              "five blades keep every lens sample inside the pentagon, out to its corners");
+        BokehSettings round = blades;
+        round.roundness = 1;
+        check(std::fabs(blade_radius(.3f, round) - 1) < 1e-6f, "fully rounded blades are a circle");
+        check(bubbleMean > circleMean, "the bubble gathers at the rim");
+        BokehSettings oval{int(Bokeh::Circle), 5, 0, 0, 2};
+        float maxX = 0, maxY = 0;
+        for (unsigned i = 0; i < 64; ++i) {
+            const auto p = lens_sample(i, 64, 1, oval);
+            maxX = std::max(maxX, std::fabs(p.x));
+            maxY = std::max(maxY, std::fabs(p.y));
+        }
+        check(maxY > maxX * 1.8f, "an anamorphic squeeze stretches the bokeh vertically");
+        check(bokeh_samples(40, BokehSettings{}) == 40 && bokeh_samples(40, blades) == 60 && bokeh_samples(1000, blades) == maxLensSamples,
+              "shaped bokeh takes half again as many lens samples for clean edges");
+        // More shapes: smooth (bright centre), onion rings, star, heart; anamorphic axis angle; colour fringe; swirl.
+        BokehSettings smooth{int(Bokeh::Smooth)}, star{int(Bokeh::Star), 6, 0, 0, 1}, heart{int(Bokeh::Heart)}, onion{int(Bokeh::Onion)};
+        float smoothMean = 0, onionNearRing = 0, onionOff = 0;
+        bool starInside = true, starTip = false, heartInside = true;
+        for (unsigned i = 0; i < 96; ++i) {
+            smoothMean += radiusOf(lens_sample(i, 96, 1, smooth)) / 96;
+            const float o = radiusOf(lens_sample(i, 96, 1, onion)) * 4;
+            (std::fabs(o - std::round(o)) < .25f ? onionNearRing : onionOff) += 1;
+            const auto p = lens_sample(i, 96, 1, star);
+            const float a = std::atan2(p.y, p.x);
+            starInside &= radiusOf(p) <= star_radius(a, star) + 1e-4f;
+            starTip |= radiusOf(p) > .85f;
+            const auto h = lens_sample(i, 96, 1, heart);
+            heartInside &= radiusOf(h) <= heart_radius(std::atan2(h.y, h.x)) + .03f; // one table bin of slack
+        }
+        check(smoothMean < circleMean / 64 * .97f, "smooth bokeh gathers its samples toward the centre");
+        check(onionNearRing > onionOff * 1.5f, "onion-ring bokeh crowds its samples onto concentric rings");
+        check(starInside && starTip && star_radius(0, star) == 1 && star_radius(3.14159265f / 6, star) < .5f,
+              "a six-point star keeps its samples inside the points and reaches the tips");
+        check(heartInside && heart_radius(-3.14159265f / 2) > heart_radius(3.14159265f / 2) * 1.5f && heart_radius(1.0f) > heart_radius(3.14159265f / 2),
+              "the heart has a notch at the top and its tip at the bottom");
+        BokehSettings tilted{int(Bokeh::Circle), 5, 0, 0, 2, 90};
+        float tx = 0, ty = 0;
+        for (unsigned i = 0; i < 64; ++i) {
+            const auto p = lens_sample(i, 64, 1, tilted);
+            tx = std::max(tx, std::fabs(p.x));
+            ty = std::max(ty, std::fabs(p.y));
+        }
+        check(tx > ty * 1.8f, "the anamorphic angle turns the stretch (90 degrees: horizontal)");
+        const auto none = fringe_weights(1, 0), green = fringe_weights(1, 1), magenta = fringe_weights(1, -1), inner = fringe_weights(.5f, 1);
+        check(none.r == 1 && none.g == 1 && none.b == 1 && green.g == 1 && green.r < .1f && green.b < .1f &&
+              magenta.g < .1f && magenta.r == 1 && inner.r == 1 && inner.b == 1,
+              "the colour fringe drops red and blue (green edges) or green (magenta edges) at the lens rim only");
+        {
+            const float s = highlight_strength(1), white = highlight_expand(1, s), mid = highlight_expand(.2f, s);
+            const float average = (white + 3 * .2f * mid) / 4, back = average * highlight_compress(average, s);
+            check(near(.6f * highlight_expand(.6f, s) * highlight_compress(.6f * highlight_expand(.6f, s), s), .6f, 1e-5f) &&
+                      near(white, 20, 1e-3f) && back > (1 + 3 * .2f) / 4 + .1f,
+                  "the highlight boost leaves a steady pixel as it was and lets a blurred highlight outweigh its dark surroundings");
+        }
+        BokehSettings swirly;
+        swirly.swirl = 1;
+        check(bokeh_samples(40, swirly) == 129, "swirl samples a 1.8x opening, so it takes 1.8^2 the samples");
+        // The frame centre accepts |u| < 1: with swirl every shape keeps its full bokeh there (the 0.22.35 ring kept none).
+        for (int shape = 0; shape < 8; ++shape) {
+            BokehSettings b = swirly;
+            b.shape = shape;
+            const unsigned count = bokeh_samples(60, b), base = swirl_base_samples(count, 1);
+            unsigned inside = 0;
+            float outer = 0;
+            for (unsigned i = 0; i < count; ++i) {
+                const auto s = lens_sample(i, count, 1, b);
+                const float u = std::hypot(s.ux, s.uy);
+                inside += u <= 1 + 1e-4f;
+                outer = std::max(outer, u);
+                if (i < base) check(near(s.x, shape_sample(i, base, 1, b).x, 1e-6f), "swirl keeps the shape samples first");
+            }
+            check(inside == base && base * 3.3f >= count && outer > 1.7f && outer <= 1.8f + 1e-4f,
+                  "swirl keeps the shape for the frame centre and spreads the rest out to 1.8x for the edge arcs");
+        }
+    }
     const auto first = lens_sample(5, 32, 6), again = lens_sample(5, 32, 6);
     check(first.x == again.x && first.jitterY == again.jitterY, "every tile uses the identical lens sequence");
 
@@ -73,6 +164,28 @@ int main() {
     check(dof_mode(dof, true, true) == DofMode::Native && dof_mode(dof, true, false) == DofMode::Aperture &&
           dof_mode(dof, false, true) == DofMode::Off,
           "native preview when the engine filter draws, aperture capture otherwise, nothing outside photo mode");
+    dof.method = int(DofMethod::Engine);
+    check(dof_mode(dof, true, true) == DofMode::Native && dof_mode(dof, true, false) == DofMode::Native,
+          "the engine method stays on the engine filter, also while the scene has none");
+    dof.method = int(DofMethod::Aperture);
+    check(dof_mode(dof, true, true) == DofMode::Aperture && dof_mode(dof, false, true) == DofMode::Off,
+          "the aperture method accumulates lens samples even where the engine filter draws");
+    dof.method = int(DofMethod::Auto);
+    {
+        const auto base = engine_dof_strength(2.8f, 4), wide = engine_dof_strength(1.4f, 4), narrow = engine_dof_strength(16, 1);
+        check(base.limit == 1 && base.aperture == 4 && wide.aperture > base.aperture && narrow.aperture < base.aperture &&
+              narrow.limit < 1 && engine_dof_strength(.5f, 16).aperture == 16,
+              "the engine depth of field follows the f-number and multiplier: full blur limit at f/2.8 x4, wider lenses blur more");
+        check(base.passes == 3 && base.blurSize == 2 && narrow.passes == 1 && narrow.blurSize == 1 &&
+              engine_dof_strength(.5f, 16).passes == 6 && engine_dof_strength(.5f, 16).blurSize == 8,
+              "stronger lenses widen the engine blur (passes +0x20 and size +0x40; the filter's own defaults are 1 and 1)");
+        const auto r = engine_dof_range(2093), close = engine_dof_range(300);
+        // The depth ramp is linear in 1 / distance: blur fraction (1/f - 1/w) / (1/f - 1/far) against the lens (1 - f/w).
+        const auto fraction = [&](float w) { return (1 / 2093.f - 1 / w) / (1 / 2093.f - 1 / r.farDistance); };
+        check(near(r.nearDistance, 1046.5f, .01f) && r.farDistance >= 50000 && close.nearDistance == 150 &&
+              near(fraction(2200), 1 - 2093.f / 2200, .01f) && fraction(2200) < .06f,
+              "engine blur follows the thin-lens curve: a subject 5 % behind the focus stays nearly sharp, full blur at infinity and at half the focus");
+    }
     // f/2.8 on a 50 mm equivalent lens (P00 = 50 / 18): aperture diameter 17.9 mm, radius 0.89 cm at x1.
     const float p50 = 50.f / 18;
     for (float aspect : {16.f / 9, 3440.f / 1440}) {
@@ -102,7 +215,8 @@ int main() {
     check(near(c14, 2 * c28, .01f) && near(c56, c28 / 2, .01f) && c14 > c28 && c28 > c56,
           "halving the f-number doubles the blur circle (smaller f blurs more)");
     check(coc_pixels(1, p50, 3440, 200, 200) == 0, "the focus plane has no blur");
-    check(lens_samples_for(1) == minLensSamples && lens_samples_for(100) == 50 && lens_samples_for(5000) == maxLensSamples,
+    check(lens_samples_for(1) == minLensSamples && lens_samples_for(40) == 20 && lens_samples_for(5000) == maxLensSamples &&
+              lens_copy_spacing(200, lens_samples_for(200)) <= lensCopySpacing + .1f && lens_copy_spacing(400, 192) > 20,
           "lens samples follow the blur diameter within bounds");
     check(near(capture_seconds(4, 50, 2, 60, .3f), 4 * (100.f / 60 + .3f), 1e-3f), "time estimate scales with tiles and samples");
 

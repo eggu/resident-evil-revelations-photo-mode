@@ -16,7 +16,9 @@
 #include "engine_filters.h"
 #include "game.h"
 #include "panel.h"
+#include "placement.h"
 #include "tracking.h"
+#include <vector>
 
 namespace engine {
 namespace {
@@ -24,6 +26,13 @@ constexpr uintptr_t kImageBegin = 0x401000, kImageEnd = 0x400000 + 0xe1a000;
 constexpr uintptr_t kUnits = 0x11e0184;
 constexpr uintptr_t kCoordDti = 0x11e0668, kPlayerDti = 0x117b498, kWeaponDti = 0x1173c70, kFilterDti = 0x11e162c,
                     kToneDti = 0x11e140c, kBloomDti = 0x11e150c, kDofDti = 0x11e156c, kMotionBlurDti = 0x11e15ec;
+// The GUI system (*0x1182ca4, DTI 0x1182ca8) also reaches two HUD texts directly; the HUD hide closes them through it
+// as well as skipping their draw. +0x104: uGUI_TelopChangeControl ("Controller" / "Keyboard/Mouse"), shown by 0x827a20
+// and hidden by 0x827a90. +0x780: the rt_subtitles uScheduler; its tracks (0x9b77d0: array +0x4c, count +0x50, unit
+// at +8) hold uGUISubtitles units, which the game hides by clearing 0xf0000 in their +0xc flags (0x8453bf).
+constexpr uintptr_t kGuiSystem = 0x1182ca4, kGuiSystemDti = 0x1182ca8, kSchedulerDti = 0x11e02b4;
+constexpr uintptr_t kSubtitlesDti = 0x11e1ec0, kInputNoticeDti = 0x11828e0, kInputNoticeHide = 0x827a90;
+constexpr unsigned kSubtitlesShowBits = 0xf0000;
 constexpr uintptr_t kGameSystem = 0x1169108, kCoopManager = 0x1169398, kCoopVtable = 0x1092d08, kRankManager = 0x116a7e4,
                     kRankRecordVtable = 0x1095120;
 // Screen UI drawn through the unit render call: uGUI and its 90 subclasses, the cockpit manager, and the
@@ -52,12 +61,53 @@ template<class T> void put(void *base, uintptr_t offset, T value) { memcpy((BYTE
 template<class T> T va(uintptr_t address) { return *(volatile T *)address; }
 bool in_image(uintptr_t address) { return address >= kImageBegin && address < kImageEnd; }
 
+// Another mod (a dinput8.dll menu watcher) replaces every slot of most uGUI vtables in place with its own thunks, so a
+// vtable in the image whose getter is not `mov eax, imm32; ret` is looked up again in rerev.exe's .rdata on disk,
+// read once on first use.
+std::vector<BYTE> rdataBytes;
+uintptr_t rdataVa;
+BOOL CALLBACK read_disk_rdata(PINIT_ONCE, PVOID, PVOID *) {
+    std::vector<BYTE> &bytes = rdataBytes;
+    uintptr_t &va = rdataVa;
+    const auto *dos = (const IMAGE_DOS_HEADER *)0x400000;
+    const auto *nt = (const IMAGE_NT_HEADERS32 *)(0x400000 + dos->e_lfanew);
+    const IMAGE_SECTION_HEADER *section = IMAGE_FIRST_SECTION(nt);
+    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section) {
+        if (memcmp(section->Name, ".rdata", 6)) continue;
+        char path[MAX_PATH];
+        if (!GetModuleFileNameA(nullptr, path, sizeof path)) break;
+        HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (file == INVALID_HANDLE_VALUE) break;
+        std::vector<BYTE> data(section->SizeOfRawData);
+        DWORD got = 0;
+        if (SetFilePointer(file, section->PointerToRawData, nullptr, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
+            ReadFile(file, data.data(), (DWORD)data.size(), &got, nullptr) && got == data.size())
+            bytes.swap(data), va = 0x400000 + section->VirtualAddress;
+        CloseHandle(file);
+        break;
+    }
+    panel::log_line(bytes.empty() ? "rerev.exe .rdata not read: patched vtables stay unknown"
+                                  : "rerev.exe .rdata read for vtables another mod patched");
+    return TRUE;
+}
+const BYTE *disk_rdata(uintptr_t &begin, uintptr_t &end) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, read_disk_rdata, nullptr, nullptr);
+    begin = rdataVa, end = rdataVa + rdataBytes.size();
+    return rdataBytes.data();
+}
+uintptr_t getter_dti(uintptr_t getter) {
+    if (!in_image(getter) || at<BYTE>((const void *)getter, 0) != 0xb8 || at<BYTE>((const void *)getter, 5) != 0xc3) return 0;
+    return at<uintptr_t>((const void *)getter, 1);
+}
 uintptr_t dti_of(const void *object) {
     const uintptr_t vtable = at<uintptr_t>(object, 0);
     if (!in_image(vtable)) return 0;
-    const uintptr_t getter = at<uintptr_t>((const void *)vtable, 0x10);
-    if (!in_image(getter) || at<BYTE>((const void *)getter, 0) != 0xb8 || at<BYTE>((const void *)getter, 5) != 0xc3) return 0;
-    return at<uintptr_t>((const void *)getter, 1);
+    if (const uintptr_t type = getter_dti(at<uintptr_t>((const void *)vtable, 0x10))) return type;
+    uintptr_t begin, end;
+    const BYTE *rdata = disk_rdata(begin, end);
+    if (vtable + 0x14 > end || vtable + 0x10 < begin) return 0;
+    return getter_dti(at<uintptr_t>(rdata, vtable + 0x10 - begin));
 }
 bool derives(uintptr_t type, uintptr_t base) {
     for (unsigned depth = 0; in_image(type) && depth < 16; ++depth, type = at<uintptr_t>((const void *)type, 0x10))
@@ -71,6 +121,8 @@ bool drawn(const BYTE *unit) { // the sUnit draw pass condition (0x9b485c): stat
 
 // ---- Scan (game thread) and what the render call reads (any thread) ----
 std::atomic<const BYTE *> actors[2]{};
+SRWLOCK placeLock = SRWLOCK_INIT; // character placement wanted by the panel (see place_characters)
+photo::Placement placeWanted[2];
 std::atomic<bool> hide[6]{}; // self, self weapon, partner, partner weapon, hud, motion blur
 enum { HideSelf, HideSelfWeapon, HidePartner, HidePartnerWeapon, HideHud, HideBlur };
 constexpr unsigned kMaxSkipped = 16;
@@ -85,6 +137,9 @@ struct Filters {
 // are remembered so only those are cleared again.
 constexpr unsigned kDrawBits = 0x4800;
 std::atomic<bool> dofUnitsWanted{};
+// The photo mode is on (panel open, photo camera, world freeze or a capture): only then is game memory read for
+// characters and filters. Set on the game thread each tick.
+std::atomic<bool> photoOn{};
 struct DrawnByUs { BYTE *unit; unsigned bits; };
 DrawnByUs drawnByUs[4];
 Filters scanned{};
@@ -107,6 +162,49 @@ template<class Visit> void each_unit(Visit visit) {
     }
 }
 
+BYTE *subtitlesHidden[4]; // game thread only: subtitle units whose show bits the HUD hide cleared
+
+// Clears or sets again the subtitles' show bits; a unit no longer in the scheduler is forgotten (it may be freed).
+void hide_subtitles(BYTE *unit, bool want, bool seen[4]) {
+    unsigned slot = 0;
+    while (slot < 4 && subtitlesHidden[slot] != unit) ++slot;
+    const unsigned flags = at<unsigned>(unit, 0xc);
+    if (slot < 4) {
+        seen[slot] = true;
+        if (!want) put(unit, 0xc, flags | kSubtitlesShowBits), subtitlesHidden[slot] = nullptr;
+    } else if (want && (flags & kSubtitlesShowBits)) {
+        for (slot = 0; slot < 4 && subtitlesHidden[slot]; ++slot) {}
+        if (slot < 4) put(unit, 0xc, flags & ~kSubtitlesShowBits), subtitlesHidden[slot] = unit, seen[slot] = true;
+    }
+}
+
+void gui_overlays() {
+    const bool hideHud = photoOn.load() && hide[HideHud].load();
+    bool seen[4] = {};
+    BYTE *gui = va<BYTE *>(kGuiSystem);
+    if (gui && dti_of(gui) == kGuiSystemDti) {
+        BYTE *notice = at<BYTE *>(gui, 0x104);
+        const uintptr_t noticeType = notice ? dti_of(notice) : 0;
+        static const unsigned char hideBytes[] = {0x56, 0x8b, 0xf1, 0x8b, 0x86, 0x78, 0x02, 0x00, 0x00};
+        static const bool hideMatches = !memcmp((const void *)kInputNoticeHide, hideBytes, sizeof hideBytes);
+        if (hideMatches && hideHud && noticeType == kInputNoticeDti && at<int>(notice, 0x274))
+            ((void(__attribute__((thiscall)) *)(void *))kInputNoticeHide)(notice);
+        BYTE *subtitles = at<BYTE *>(gui, 0x780);
+        const uintptr_t schedulerType = subtitles ? dti_of(subtitles) : 0;
+        if (derives(schedulerType, kSchedulerDti)) {
+            BYTE *const *tracks = at<BYTE *const *>(subtitles, 0x4c);
+            const unsigned count = std::min(at<unsigned>(subtitles, 0x50), 100u);
+            for (unsigned i = 0; tracks && i < count; ++i) {
+                BYTE *unit = tracks[i] ? at<BYTE *>(tracks[i], 8) : nullptr;
+                if (!unit || !derives(dti_of(unit), kSubtitlesDti)) continue;
+                hide_subtitles(unit, hideHud, seen);
+            }
+        }
+    }
+    for (unsigned i = 0; i < 4; ++i)
+        if (!seen[i]) subtitlesHidden[i] = nullptr;
+}
+
 void scan() {
     const BYTE *found[2] = {};
     Filters f{};
@@ -126,6 +224,7 @@ void scan() {
             }
         }
     });
+    gui_overlays();
     for (unsigned i = 0; i < 2; ++i) actors[i].store(found[i]);
     // One line whenever what the scan finds changes: tells from one session whether characters and filters are reachable.
     static unsigned last = ~0u;
@@ -167,6 +266,7 @@ bool skip_unit(const void *unit) {
         for (uintptr_t base : kHudDtis)
             if (derives(type, base)) return true;
     if (hide[HideBlur].load() && derives(type, kMotionBlurDti)) return true;
+    if (!photoOn.load()) return false; // characters and filter units are read only while the photo mode is on
     for (const auto &s : skipped)
         if (s.load() == unit) return true;
     // A character, or a unit attached to one (weapon, laser, flashlight model): walk the uCoord parents.
@@ -194,8 +294,20 @@ void set_hidden(const Hidden &h) {
     refresh_skips();
 }
 bool partner_available() { return actors[1].load() != nullptr; }
+photo::Placement placement(bool partner) {
+    AcquireSRWLockShared(&placeLock);
+    const photo::Placement p = placeWanted[partner];
+    ReleaseSRWLockShared(&placeLock);
+    return p;
+}
+void set_placement(bool partner, const photo::Placement &placement) {
+    AcquireSRWLockExclusive(&placeLock);
+    placeWanted[partner] = placement;
+    ReleaseSRWLockExclusive(&placeLock);
+}
 
 bool character_point(bool partner, bool eyes, float *out, float *facingYaw) {
+    if (!photoOn.load()) return false;
     const BYTE *unit = actors[partner ? 1 : 0].load();
     // Scanned on the game thread: still the same player unit (it may have been freed with the stage since)?
     if (!unit || !panel::memory_readable(unit, 0xe34) || !derives(dti_of(unit), kPlayerDti) || at<int>(unit, 0xe30) != (partner ? 2 : 1))
@@ -203,13 +315,16 @@ bool character_point(bool partner, bool eyes, float *out, float *facingYaw) {
     const BYTE *map = at<const BYTE *>(unit, 0x2b8), *joints = at<const BYTE *>(unit, 0x2b4);
     if (!map || !joints || !panel::memory_readable(map, 256)) return false;
     const float ox = at<float>(unit, 0xe0), oy = at<float>(unit, 0xe4), oz = at<float>(unit, 0xe8);
+    unsigned jointCount = 0;
+    for (unsigned id = 0; id < 256; ++id)
+        if (map[id] != 0xff) jointCount = std::max(jointCount, map[id] + 1u);
+    if (!jointCount || !panel::memory_readable(joints, jointCount * 0xa0)) return false; // one check, not one a joint
     float up[256], axis[256], pos[256][3];
     int count = 0;
     for (unsigned id = 0; id < 256; ++id) {
         const unsigned index = map[id];
         if (index == 0xff) continue;
         const BYTE *joint = joints + index * 0xa0;
-        if (!panel::memory_readable(joint + 0x40, 12)) continue;
         pos[count][0] = at<float>(joint, 0x40), pos[count][1] = at<float>(joint, 0x44), pos[count][2] = at<float>(joint, 0x48);
         up[count] = pos[count][1] - oy;
         axis[count] = std::hypot(pos[count][0] - ox, pos[count][2] - oz);
@@ -218,7 +333,17 @@ bool character_point(bool partner, bool eyes, float *out, float *facingYaw) {
     const int pick = photo::pick_track_joint(up, axis, count, eyes);
     if (pick < 0) return false;
     for (int c = 0; c < 3; ++c) out[c] = pos[pick][c];
-    if (facingYaw) *facingYaw = std::atan2(at<float>(unit, 0xd0), at<float>(unit, 0xd8)); // the world matrix's Z row
+    const float fx = at<float>(unit, 0xd0), fz = at<float>(unit, 0xd8); // the world matrix's Z row: the body faces it
+    if (facingYaw) *facingYaw = std::atan2(fx, fz);
+    const float flat = std::hypot(fx, fz);
+    if (eyes && flat > 1e-3f && std::isfinite(flat)) {
+        // ponytail: the top joint sits behind and above the eyes; a fixed offset along the body's facing (user
+        // measurement 2026-12-10: Lock-On 342 vs manual focus on the eyes 329). Per-joint eye ids would be exact.
+        constexpr float kEyeForward = 12, kEyeDown = 6;
+        out[0] += fx / flat * kEyeForward;
+        out[1] -= kEyeDown;
+        out[2] += fz / flat * kEyeForward;
+    }
     return true;
 }
 
@@ -253,6 +378,7 @@ unsigned set_native_dof_units(bool enable) {
     ReleaseSRWLockShared(&scanLock);
     return found;
 }
+
 bool set_unit_drawn(void *unit, bool shown) {
     for (auto &s : skipped) {
         const void *current = s.load();
@@ -287,11 +413,19 @@ struct Want {
 struct ToneSaved { BYTE *unit; float bright, dark; };
 constexpr float kHeldBright = photo::heldExposure.bright, kHeldDark = photo::heldExposure.dark;
 struct BloomSaved { BYTE *unit; photo::BloomValues original, written; bool wrote; };
-struct DofSaved { BYTE *unit; float values[5], written[5]; };
+// Raw bits: mBlurCount is an int.
+constexpr size_t kDofFieldCount = 8;
+struct DofSaved { BYTE *unit; uint32_t values[kDofFieldCount], written[kDofFieldCount]; };
 ToneSaved tones[4];
 BloomSaved blooms[4];
 DofSaved dofs[4];
-constexpr uintptr_t kDofFields[5] = {0x80, 0x84, 0x88, 0x8c, 0x90}; // far limit, near limit, near, far, focal
+// uDOFFilter (property table 0xacfda0): +0x40 mBlurCount (int, setter 0xac6640), +0x60 mBlurSize, +0x6c mAperture,
+// +0x80 mFarBlurLimit, +0x84 mNearBlurLimit, +0x88 mNear, +0x8c mFar, +0x90 mFocal: RE5's fields 0x20 further on.
+constexpr uintptr_t kBlurCount = 0x40, kBlurSize = 0x60, kAperture = 0x6c, kFarLimit = 0x80, kNearLimit = 0x84,
+                    kNear = 0x88, kFar = 0x8c, kFocal = 0x90;
+constexpr uintptr_t kDofFields[kDofFieldCount] = {kBlurCount, kBlurSize, kAperture, kFarLimit, kNearLimit, kNear, kFar, kFocal};
+static_assert(std::size(kDofFields) == kDofFieldCount);
+
 
 template<class T> T at(const void *base, uintptr_t offset) {
     T value;
@@ -317,13 +451,22 @@ template<class Saved> Saved *free_slot(Saved (&list)[4]) {
     return nullptr;
 }
 std::atomic<unsigned> dofSeen{}, dofDrawn{};
+// Once per filter: what the game set, to calibrate the photo lens mapping from a game log.
+void log_dof_fields(const BYTE *unit, const char *when) {
+    char line[260];
+    snprintf(line, sizeof line, "DOF filter %p %s: type %d blurType %d count %d size %g aperture %g focalLength %g "
+             "limits %g/%g near %g far %g focal %g", static_cast<const void *>(unit), when, at<int>(unit, 0x44), at<int>(unit, 0x48),
+             at<int>(unit, kBlurCount), at<float>(unit, kBlurSize), at<float>(unit, kAperture), at<float>(unit, 0x70),
+             at<float>(unit, kFarLimit), at<float>(unit, kNearLimit), at<float>(unit, kNear), at<float>(unit, kFar), at<float>(unit, kFocal));
+    panel::log_line(line);
+}
 }
 
 // Game thread: the current unit list, then the wanted values written (or the found ones restored).
 void apply(BYTE *const *toneUnits, unsigned toneCount, BYTE *const *bloomUnits, unsigned bloomCount, BYTE *const *dofUnits,
-           unsigned dofCount, unsigned drawnDofs) {
+           unsigned dofCount, unsigned drawnDofs, bool allowed) {
     AcquireSRWLockShared(&wantLock);
-    const Want w = want;
+    const Want w = allowed ? want : Want{}; // photo mode off: everything written is given back
     ReleaseSRWLockShared(&wantLock);
     dofSeen.store(dofCount);
     dofDrawn.store(drawnDofs);
@@ -368,8 +511,8 @@ void apply(BYTE *const *toneUnits, unsigned toneCount, BYTE *const *bloomUnits, 
     for (auto &d : dofs) {
         if (d.unit && (gone(d.unit, dofUnits, dofCount) || !w.dofOverride)) {
             if (!gone(d.unit, dofUnits, dofCount))
-                for (unsigned f = 0; f < 5; ++f)
-                    if (at<float>(d.unit, kDofFields[f]) == d.written[f]) put(d.unit, kDofFields[f], d.values[f]);
+                for (size_t f = 0; f < kDofFieldCount; ++f)
+                    if (at<uint32_t>(d.unit, kDofFields[f]) == d.written[f]) put(d.unit, kDofFields[f], d.values[f]);
             d = {};
         }
     }
@@ -379,22 +522,38 @@ void apply(BYTE *const *toneUnits, unsigned toneCount, BYTE *const *bloomUnits, 
             DofSaved *saved = slot(dofs, unit);
             if (!saved && (saved = free_slot(dofs))) {
                 saved->unit = unit;
-                for (unsigned f = 0; f < 5; ++f) saved->values[f] = at<float>(unit, kDofFields[f]);
+                for (size_t f = 0; f < kDofFieldCount; ++f) saved->values[f] = at<uint32_t>(unit, kDofFields[f]);
+                log_dof_fields(unit, "before the photo lens");
+            } else if (saved) {
+                // A field the engine changed since our last write is its new value to restore later.
+                for (size_t f = 0; f < kDofFieldCount; ++f)
+                    if (at<uint32_t>(unit, kDofFields[f]) != saved->written[f]) saved->values[f] = at<uint32_t>(unit, kDofFields[f]);
             }
             const auto &s = w.dof;
-            // ponytail: the native near/far blur limits are uncalibrated; the ranges map to focus -/+ range and the
-            // limits to the aperture as a 0..1 strength, as in RE5 Photo Mode.
-            const float strength = std::clamp(1.4f / s.fNumber * s.boost / 4.f, 0.f, 1.f);
-            put(unit, 0x90, s.focus);
-            put(unit, 0x88, std::max(1.f, s.focus - s.nearRange));
-            put(unit, 0x8c, s.focus + s.farRange);
-            put(unit, 0x84, strength);
-            put(unit, 0x80, strength);
+            // RE5 Photo Mode 1.1.0's thin-lens mapping (calibrated on RE5's uDOFFilter draw).
+            // ponytail: not calibrated against RE Revelations' draw yet; the "DOF filter" log lines carry the game's values.
+            const auto strength = photo::engine_dof_strength(s.fNumber, s.boost);
+            const auto range = photo::engine_dof_range(s.focus);
+            put(unit, kFocal, s.focus);
+            put(unit, kNear, range.nearDistance);
+            put(unit, kFar, range.farDistance);
+            put(unit, kNearLimit, strength.limit);
+            put(unit, kFarLimit, strength.limit);
+            put(unit, kAperture, strength.aperture);
+            put(unit, kBlurSize, strength.blurSize);
+            put(unit, kBlurCount, strength.passes);
             if (saved)
-                for (unsigned f = 0; f < 5; ++f) saved->written[f] = at<float>(unit, kDofFields[f]);
+                for (size_t f = 0; f < kDofFieldCount; ++f) saved->written[f] = at<uint32_t>(unit, kDofFields[f]);
         }
 }
 
+// A filter value written by the photo mode is still to be given back.
+bool holding() {
+    for (const auto &t : tones) if (t.unit) return true;
+    for (const auto &b : blooms) if (b.unit) return true;
+    for (const auto &d : dofs) if (d.unit) return true;
+    return false;
+}
 void set_capture_lock(bool holdExposure, bool bloomOff) {
     AcquireSRWLockExclusive(&wantLock);
     want.holdExposure = holdExposure;
@@ -407,8 +566,10 @@ void set_bloom_user(const photo::BloomUser &user) {
     want.bloomUser = user;
     ReleaseSRWLockExclusive(&wantLock);
 }
-NativeDof native_dof() { return {dofDrawn.load() > 0, dofSeen.load(), 1}; }
-void set_dof_override(bool enabled, const photo::DofSettings &dof) {
+// Ready means a uDOFFilter is listed: RE Revelations keeps one in gameplay that Photo Mode switches on itself, so
+// Auto uses the engine wherever a filter exists (testing "drawn" would only see our own switch and latch Auto).
+NativeDof native_dof() { return {dofSeen.load() > 0, dofDrawn.load(), 1}; }
+void set_dof_override(bool enabled, const photo::DofSettings &dof, float) {
     AcquireSRWLockExclusive(&wantLock);
     if (enabled != want.dofOverride && panel::verbose_log()) panel::log_line(enabled ? "DOF native override ON" : "DOF native override OFF");
     want.dofOverride = enabled;
@@ -425,14 +586,142 @@ void report_native_dof(const char *reason) {
 namespace engine {
 namespace {
 void refresh_skips() {
-    bool any = false;
-    for (const auto &h : hide) any |= h.load();
-    for (const auto &s : skipped) any |= s.load() != nullptr;
+    bool any = hide[HideHud].load() || hide[HideBlur].load();
+    if (photoOn.load()) {
+        for (unsigned i = HideSelf; i <= HidePartnerWeapon; ++i) any |= hide[i].load();
+        for (const auto &s : skipped) any |= s.load() != nullptr;
+    }
     game::set_render_skips(any);
 }
 }
-void game_tick() {
+// ---- Character placement (game thread, world frozen) ----
+// The frozen engine draws from the world matrices its last move left: a model's at +0xb0 and its joints' at
+// joint +0x10 (0xa41e60; 0xa0-byte joints at +0x2b4, id map at +0x2b8), attached uCoord units' at +0xb0. Each one
+// gets the same rigid move about the character; the value the engine had is kept and written back when the move
+// ends, and a value the engine wrote meanwhile becomes the new original (so it does not matter whether a pass
+// rebuilds joints from the model matrix).
+constexpr uintptr_t kModelDti = 0x11e0e64;
+struct Placed { float *m; float original[16], written[16]; };
+std::vector<Placed> placed[2];
+const BYTE *placedActor[2];
+
+void add_matrices(BYTE *unit, std::vector<float *> &out) {
+    out.push_back((float *)(unit + 0xb0));
+    if (!derives(dti_of(unit), kModelDti)) return;
+    const BYTE *map = at<const BYTE *>(unit, 0x2b8);
+    BYTE *joints = at<BYTE *>(unit, 0x2b4);
+    if (!map || !joints || !panel::memory_readable(map, 256)) return;
+    unsigned count = 0;
+    for (unsigned id = 0; id < 256; ++id)
+        if (map[id] != 0xff) count = std::max(count, map[id] + 1u);
+    if (count && panel::memory_readable(joints, count * 0xa0))
+        for (unsigned i = 0; i < count; ++i) out.push_back((float *)(joints + i * 0xa0 + 0x10));
+}
+bool attached_to(const BYTE *unit, const BYTE *actor) {
+    if (!derives(dti_of(unit), kCoordDti)) return false;
+    const BYTE *parent = unit;
+    for (unsigned depth = 0; depth < 6; ++depth) {
+        parent = at<const BYTE *>(parent, 0x30);
+        if (!parent || !panel::memory_readable(parent, 0x38)) return false;
+        if (parent == actor) return true;
+    }
+    return false;
+}
+void restore_placed(unsigned i) {
+    for (const auto &p : placed[i])
+        if (!memcmp(p.m, p.written, sizeof p.written)) memcpy(p.m, p.original, sizeof p.original);
+    if (!placed[i].empty()) panel::log_line(i ? "Placement: partner given back" : "Placement: player given back");
+    placed[i].clear();
+    placedActor[i] = nullptr;
+}
+void place_characters(bool frozen) {
+    AcquireSRWLockExclusive(&placeLock);
+    if (!frozen) placeWanted[0] = placeWanted[1] = {}; // a placement lasts one freeze
+    const photo::Placement wanted[2] = {placeWanted[0], placeWanted[1]};
+    ReleaseSRWLockExclusive(&placeLock);
+    for (unsigned i = 0; i < 2; ++i) {
+        BYTE *actor = (BYTE *)actors[i].load();
+        if (!frozen || !actor || photo::placement_zero(wanted[i]) || (placedActor[i] && placedActor[i] != actor)) {
+            // Only a still-scanned actor is written back; one that left the lists may be freed.
+            if (actor && placedActor[i] == actor) restore_placed(i);
+            else placed[i].clear(), placedActor[i] = nullptr;
+            continue;
+        }
+        // The matrices of this tick (units can leave the lists while frozen only with the stage).
+        std::vector<float *> now;
+        add_matrices(actor, now);
+        each_unit([&](BYTE *unit) {
+            if (unit != actor && attached_to(unit, actor)) add_matrices(unit, now);
+        });
+        std::vector<Placed> next;
+        next.reserve(now.size());
+        for (float *m : now) {
+            Placed p{m, {}, {}};
+            const auto old = std::find_if(placed[i].begin(), placed[i].end(), [&](const Placed &q) { return q.m == m; });
+            if (old != placed[i].end() && !memcmp(m, old->written, sizeof old->written)) memcpy(p.original, old->original, sizeof p.original);
+            else memcpy(p.original, m, sizeof p.original); // new, or the engine wrote it meanwhile
+            next.push_back(p);
+        }
+        if (next.empty()) continue;
+        const auto move = photo::placement_move(next[0].original, wanted[i]);
+        for (auto &p : next) {
+            photo::apply_move(move, p.original, p.written);
+            memcpy(p.m, p.written, sizeof p.written);
+        }
+        if (!placedActor[i]) {
+            char line[160];
+            snprintf(line, sizeof line, "Placement: %s %p moved with %u matrices", i ? "partner" : "player", (void *)actor, unsigned(next.size()));
+            panel::log_line(line);
+        }
+        placed[i] = std::move(next);
+        placedActor[i] = actor;
+    }
+}
+
+// A unit activated with flag 0x400 gets vtable slot 10 from the move pass (0x9b4b14); for uDOFFilter (vtable
+// 0x10ca228) that is 0xac6550, which makes its two half-size targets (+0x64, +0x68). The stage's DOF filter is
+// registered without it, so its draw (0xacd4d0) leaves at once (+0x64 null): the photo mode makes them on the game
+// thread, as the engine would.
+void make_dof_targets(BYTE *unit) {
+    constexpr uintptr_t kDofVtable = 0x10ca228, kMakeTargets = 0xac6550;
+    if (at<void *>(unit, 0x64) && at<void *>(unit, 0x68)) return;
+    if (at<uintptr_t>(unit, 0) != kDofVtable || at<uintptr_t>((const void *)kDofVtable, 10 * 4) != kMakeTargets) return;
+    ((void(__attribute__((thiscall)) *)(BYTE *))kMakeTargets)(unit);
+    const BYTE *render = va<BYTE *>(0x11e1b9c);
+    char line[160];
+    snprintf(line, sizeof line, "DOF filter %p targets made: %p %p (render off flag %d)", (void *)unit, at<void *>(unit, 0x64),
+             at<void *>(unit, 0x68), render ? render[0x433e61] : -1);
+    panel::log_line(line);
+}
+
+// The unit list is walked only while the photo mode is on, and once after it ends to give back what it still holds
+// (filter values, the engine DOF draw bits, a placement). Play without the photo mode reads nothing.
+bool tick_needed(bool photo) {
+    if (photo || placedActor[0] || placedActor[1]) return true;
+    for (const auto &d : drawnByUs)
+        if (d.unit) return true;
+    for (const BYTE *unit : subtitlesHidden)
+        if (unit) return true;
+    return filters::holding();
+}
+
+void game_tick(bool frozen, bool photo) {
+    if (photo != photoOn.exchange(photo)) refresh_skips();
+    static bool idle;
+    if (!tick_needed(photo)) {
+        if (!idle) { // nothing is held: forget the list (its units may be freed before the next use)
+            idle = true;
+            for (auto &a : actors) a.store(nullptr);
+            AcquireSRWLockExclusive(&scanLock);
+            scanned = {};
+            ReleaseSRWLockExclusive(&scanLock);
+            filters::apply(nullptr, 0, nullptr, 0, nullptr, 0, 0, false);
+        }
+        return;
+    }
+    idle = false;
     scan();
+    place_characters(frozen);
     AcquireSRWLockShared(&scanLock);
     const Filters f = scanned;
     ReleaseSRWLockShared(&scanLock);
@@ -443,7 +732,7 @@ void game_tick() {
         if (unit && !listed(f.all, f.count, (const BYTE *)unit)) s.store(nullptr), purged = true;
     }
     if (purged) refresh_skips();
-    const bool wantDof = dofUnitsWanted.load();
+    const bool wantDof = photo && dofUnitsWanted.load();
     for (auto &d : drawnByUs)
         if (d.unit && (!listed(f.dof, f.dofs, d.unit) || !wantDof)) {
             if (listed(f.dof, f.dofs, d.unit)) put(d.unit, 0xc, at<unsigned>(d.unit, 0xc) & ~d.bits);
@@ -452,6 +741,7 @@ void game_tick() {
     if (wantDof)
         for (unsigned i = 0; i < f.dofs; ++i) {
             BYTE *unit = f.dof[i];
+            make_dof_targets(unit);
             const unsigned missing = kDrawBits & ~at<unsigned>(unit, 0xc);
             if (!missing) continue;
             for (auto &d : drawnByUs)
@@ -461,6 +751,6 @@ void game_tick() {
                     break;
                 }
         }
-    filters::apply(f.tone, f.tones, f.bloom, f.blooms, f.dof, f.dofs, f.dofDrawn);
+    filters::apply(f.tone, f.tones, f.bloom, f.blooms, f.dof, f.dofs, f.dofDrawn, photo);
 }
 }

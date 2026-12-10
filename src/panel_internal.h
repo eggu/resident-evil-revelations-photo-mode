@@ -108,11 +108,29 @@ inline std::atomic<unsigned> jitterSample{};
 inline std::atomic<bool> lensActive{}, focusProbe{};
 inline std::atomic<float> lensFNumber{2.8f}, lensBoost{4}, lensFocus{}, probeSign{}, probeBaseline{}, probeP00{};
 inline std::atomic<unsigned> lensCount{1};
+// The bokeh of the running lens session, read by the projection hook on the game thread.
+inline std::atomic<int> lensShape{0}, lensBlades{5};
+inline std::atomic<float> lensRotation{0}, lensRoundness{0}, lensSqueeze{1}, lensSqueezeAngle{0}, lensFringe{0}, lensSwirl{0}, lensHighlight{0};
+inline void store_lens_bokeh(const photo::BokehSettings &b) {
+    lensShape.store(b.shape), lensBlades.store(b.blades), lensRotation.store(b.rotation), lensRoundness.store(b.roundness),
+        lensSqueeze.store(b.squeeze), lensSqueezeAngle.store(b.squeezeAngle), lensFringe.store(b.fringe), lensSwirl.store(b.swirl),
+        lensHighlight.store(b.highlight);
+}
+inline photo::BokehSettings lens_bokeh() {
+    return {lensShape.load(), lensBlades.load(), lensRotation.load(), lensRoundness.load(), lensSqueeze.load(),
+            lensSqueezeAngle.load(), lensFringe.load(), lensSwirl.load(), lensHighlight.load()};
+}
+// The accumulation weights of lens sample `index` of `count` (colour fringe, swirl) for a tile of the picture.
+photo::LensWeights lens_weights(unsigned index, unsigned count, const photo::BokehSettings &bokeh, const photo::TileWindow &window,
+                                const photo::TileWindow &frame);
 // The photo camera's unmodified projection scale (P00 = cot(horizontal FOV / 2)).
 inline std::atomic<const void *> lensCamera{};
 inline std::atomic<float> cameraP00{}, cameraAspect{};
 // GPU lens accumulation for photos: sample index inside the current tile and the per-tile count.
 inline unsigned gpuSample{}, sessionSamples{};
+// Pillarbox of the running capture (read_scene): checked on its first frame, cut off every frame.
+inline bool pillarChecked{};
+inline unsigned capturePillar{};
 inline bool seamRetried;                       // a rejected seam re-renders once (equal guard bands)
 inline ULONGLONG stageArm, stageTiles, stageEncode; // quality capture stage start times
 inline double captureEstimateMs, lastEstimateMs, lastActualMs; // this and the last capture: estimated and measured
@@ -122,6 +140,7 @@ struct Preview {
     bool active;
     photo::Pose pose;
     float focus, fNumber, boost;
+    photo::BokehSettings bokeh;
     unsigned discard, target, samples;
     DWORD changed;
 };

@@ -9,6 +9,7 @@
 #include "modes.h"
 #include "tile_math.h"
 #include "lens.h"
+#include "placement.h"
 #include <string>
 #include <vector>
 
@@ -32,6 +33,9 @@ struct State {
     const void *camera;
     bool selfHidden, partnerHidden, partnerAvailable;
     bool selfWeaponHidden, partnerWeaponHidden;
+    // Cutscene player: the running scheduler cutscene (length 0 when none can be played).
+    float cutsceneFrame = 0, cutsceneSpeed = 1;
+    unsigned cutsceneLength = 0;
 };
 struct PanelLayout {
     int x = 28, y = 28, width = 490, height = 630;
@@ -50,18 +54,21 @@ struct PanelLayout {
     int shutterKind = 0;         // 0 recorded mechanical shutter, 1 synthesized click
     bool liveDof = true;
     int dofDelayMs = 1000;
+    bool autoFreeze = false, autoFree = false; // opening the panel freezes / starts the free camera
     bool operator==(const PanelLayout &o) const {
         return x == o.x && y == o.y && width == o.width && height == o.height && collapsed == o.collapsed && tab == o.tab &&
                fit == o.fit && right == o.right && guide == o.guide && aspect == o.aspect && horizon == o.horizon &&
                frameOffset == o.frameOffset && sections == o.sections && status == o.status &&
                statusCorner == o.statusCorner && statusAlpha == o.statusAlpha && shutter == o.shutter &&
                shutterVolume == o.shutterVolume && shutterKind == o.shutterKind &&
-               liveDof == o.liveDof && dofDelayMs == o.dofDelayMs;
+               liveDof == o.liveDof && dofDelayMs == o.dofDelayMs && autoFreeze == o.autoFreeze && autoFree == o.autoFree;
     }
 };
 
 State snapshot();
 void request(Action action);
+void cutscene_seek(float frame);  // scheduler frame of the running cutscene
+void cutscene_speed(float speed); // 0.25 to 2
 float zoom_fov_limit(const photo::Settings &settings);
 void update_settings(const photo::Settings &settings, bool applyFov = false);
 bool save_settings(const photo::Settings &settings);
@@ -105,9 +112,29 @@ void configure_preview_key(int preview);
 void pad_preview(bool held); // the pad's preview buttons, every pad poll
 struct EngineFilter { void *unit; const char *name; };
 unsigned engine_filters(EngineFilter *out, unsigned max);
+// A drawn unit of the class with this vtable on any unit line (the first found), or null.
+void *find_drawn_unit(uintptr_t vtable, size_t span);
 bool set_unit_drawn(void *unit, bool drawn);
+// Character placement while the world is frozen (main.cpp -> engine); the engine clears it when the freeze ends.
+photo::Placement placement(bool partner);
+void request_placement(bool partner, const photo::Placement &placement);
 // World position of the player's or partner's head or body joint (Lock-On focus).
 bool character_point(bool partner, bool eyes, float *out, float *facingYaw = nullptr);
+// The game is in a cutscene that still renders with its bars (not widened to the full screen by Photo Mode).
+bool scene_in_cutscene();
+// Photo Mode has widened the running cutscene to the full screen.
+bool cutscene_widened();
+// The black line probe: drawn units grouped by class, units kept undrawn until the cutscene is narrowed again, and
+// all screen layouts left undrawn (kept so while widened when the probe found them).
+struct ProbeClass { const char *name; void *units[96]; unsigned count; };
+unsigned probe_classes(ProbeClass *out, unsigned max);
+void keep_hidden_while_widened(void *unit);
+void set_probe_hide_layouts(bool hide, bool keepWhileWidened = false);
+// The game screen (capture extent) once known, else 0.
+unsigned screen_width();
+unsigned screen_height();
+// Depth of a world point in the view matrix the game last built for the active camera (false before one exists).
+bool rendered_view_depth(const float *world, float &depth);
 bool save_dof(const photo::DofSettings &dof);
 void before_present(IDirect3DDevice9 *device);
 bool suppress_capture_hud();

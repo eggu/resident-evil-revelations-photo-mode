@@ -133,6 +133,8 @@ bool TileCapture::restart(const TileLayout *next) {
     rows.store(0);
     fallback.store(TileFallback::None);
     retryOnSeam.store(false);
+    leftRightSeam.store(false);
+    worstSeam.store(0);
     result.store(S_FALSE);
     return true;
 }
@@ -357,15 +359,21 @@ void TileCapture::encode(const std::wstring &folder) {
             }
             // The overlaps feed the composite: per-tile gain and offset, then the visible-seam verdict.
             const auto gains = solve_gains(nx, layout.ny, pairs);
-            double worstBefore = 0, worstAfter = 0;
+            double worstBefore = 0, worstAfter = 0, worstScore = -1;
             for (unsigned b = 0; b < count; ++b)
                 for (unsigned side = 0; side < 2; ++side) {
                     if (!pairs[b][side].n) continue;
                     const unsigned a = side == 0 ? b - 1 : b - nx;
-                    const auto seam = check_seam(pairs[b][side], pairBlocks[b][side], gains[a], gains[b]);
+                    const auto seam = check_seam(pairs[b][side], pairBlocks[b][side], gains[a], gains[b],
+                                                 lensSamples.load() ? maxLensSeamStep : maxSeamStep);
                     worstBefore = std::max(worstBefore, seam.stepBefore);
                     worstAfter = std::max(worstAfter, seam.stepAfter);
                     acceptable &= !seam.visible;
+                    if (seam.visible && side == 0) leftRightSeam.store(true);
+                    if (seam.visible && seam.stepAfter + seam.rms > worstScore) {
+                        worstScore = seam.stepAfter + seam.rms;
+                        worstSeam.store(a | b << 8);
+                    }
                     if (!seam.visible && !panel::verbose_log()) continue; // a visible seam is always reported
                     char line[240];
                     snprintf(line, sizeof line, "Seam %u/%u %s: block step %.2f -> %.2f after gains, RMS %.2f, tile %u gain %.3f/%.3f/%.3f "

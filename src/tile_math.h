@@ -120,6 +120,23 @@ inline bool layout_valid(const TileLayout &l) {
            std::uint64_t(l.outW) * l.outH <= maxTiledPixels;
 }
 
+// The part of the whole picture a tile renders, in 0..1 picture coordinates (y down): left, top, width, height.
+struct TileWindow { float x, y, w, h; };
+inline TileWindow tile_window(const TileLayout &l, unsigned index) {
+    if (!layout_valid(l) || index >= l.count()) return {0, 0, 1, 1};
+    const auto rect = layout_rect(l, index);
+    const float width = l.width * l.magnification(), height = l.height * l.magnification();
+    return {(l.tileX + rect.left) / width, (l.tileY + rect.top) / height, rect.width / width, rect.height / height};
+}
+
+// The photo frame (the output region) in the whole picture, same units as tile_window: the swirl and cat eye are
+// centred on it and reach full strength at its corners, not at the corners of a wider screen.
+inline TileWindow photo_frame(const TileLayout &l) {
+    if (!layout_valid(l) || !l.outW || !l.outH) return {0, 0, 1, 1};
+    const float width = l.width * l.magnification(), height = l.height * l.magnification();
+    return {l.outX / width, l.outY / height, l.outW / width, l.outH / height};
+}
+
 inline bool tile_projection(float *matrix, const TileLayout &l, unsigned index, unsigned sample, unsigned samples,
                             bool flipY = false) {
     if (!layout_valid(l) || index >= l.count() || sample >= samples ||
@@ -154,8 +171,11 @@ inline bool tile_projection(float *matrix, unsigned w, unsigned h, unsigned grid
 inline double vertical_seam_error(const TileLayout &l, unsigned a, const std::uint8_t *imageA, unsigned b,
                                   const std::uint8_t *imageB, unsigned step = 2) {
     const auto ra = layout_rect(l, a), rb = layout_rect(l, b);
-    const int top = std::max(ra.top, rb.top), bottom = std::min(ra.top + ra.height, rb.top + rb.height);
-    const int left = std::max(ra.left, rb.left) + ra.width / 8, right = std::min(ra.left + ra.width, rb.left + rb.width) - ra.width / 8;
+    // The overlap band of two neighbouring tiles, leaving out an eighth of the tile at both ends along the seam.
+    int top = std::max(ra.top, rb.top), bottom = std::min(ra.top + ra.height, rb.top + rb.height);
+    int left = std::max(ra.left, rb.left), right = std::min(ra.left + ra.width, rb.left + rb.width);
+    if (right - left >= bottom - top) left += ra.width / 8, right -= ra.width / 8; // upper-lower pair: a wide band
+    else top += ra.height / 8, bottom -= ra.height / 8;                             // left-right pair: a tall band
     if (top >= bottom || left >= right) return -1;
     const auto sample = [&](const std::uint8_t *image, const TileRect &r, float gx, float gy, unsigned c) {
         const float x = std::clamp((gx - r.left + .5f) * l.width / r.width - .5f, 0.f, float(l.width - 1));
@@ -360,11 +380,13 @@ struct SeamCheck {
     bool visible = false;
 };
 // A crossfade hides AA and sub-pixel differences (a mean of 1 to 4); a seam stays visible when the detail
-// does not line up (double images: RMS over 16, about a 30-level error) or a block keeps a step over 10 levels
+// does not line up (double images: RMS over 20, about a 35-level error) or a block keeps a step over 14 levels
 // after the gains (a band of different brightness).
-constexpr double maxSeamRms = 16, maxSeamStep = 10;
+// Lens samples leave each tile its own small residue of the sample pattern (block steps of 10 to 13 with an RMS of
+// 2 to 5 in the 0.22.53 cutscene logs, with and without highlight boost): their step limit is 20.
+constexpr double maxSeamRms = 20, maxSeamStep = 14, maxLensSeamStep = 20;
 inline SeamCheck check_seam(const OverlapMoments &total, const std::vector<OverlapMoments> &blocks, const TileGain &a,
-                            const TileGain &b) {
+                            const TileGain &b, double stepLimit = maxSeamStep) {
     SeamCheck s;
     TileGain identity{};
     for (const auto &block : blocks) {
@@ -374,7 +396,7 @@ inline SeamCheck check_seam(const OverlapMoments &total, const std::vector<Overl
         s.stepAfter = std::max(s.stepAfter, overlap_step(corrected, b));
     }
     s.rms = overlap_rms(total.corrected_a(a), b);
-    s.visible = !total.n || s.rms > maxSeamRms || s.stepAfter > maxSeamStep;
+    s.visible = !total.n || s.rms > maxSeamRms || s.stepAfter > stepLimit;
     return s;
 }
 

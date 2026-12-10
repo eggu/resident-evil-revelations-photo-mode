@@ -100,8 +100,25 @@ int main() {
           "shutdown and loading end the photo session immediately");
     check(session_end(0x10000, 0, false, false, true, true, false, true) == End::Transition &&
           session_end(0x4000, 0, false, false, true, true, false, true) == End::Transition &&
-          session_end(0x10000000, 0, false, false, true, true, false, true) == End::Transition,
+          session_end(0x08000000, 0, false, false, true, true, false, true) == End::Transition,
           "title return, restart, and events clear the photo session");
+    // 0.22.15 cutscene probe: in-engine cutscenes run with status 10000002 / 90000006 on one uMotionCamera.
+    check(session_end(0x10000002, 0, false, false, true, true, false, true) == End::None &&
+          session_end(0x90000006, 0, false, false, true, true, false, true) == End::None &&
+          session_end(0x10000400, 0, false, false, true, true, false, true) == End::Transition,
+          "a cutscene keeps the photo camera; other transition bits still end it");
+    check(cutscene_changed(0x00000000, 0x10000001) && cutscene_changed(0x10000800, 0x00000800) &&
+          !cutscene_changed(0x10000002, 0x90000006),
+          "entering or leaving a cutscene ends the session once, at the boundary");
+    check(!can_freeze(true, true, 0x10000002) && can_freeze(true, true, 0x10000002, true) &&
+          !can_freeze(true, true, 0x10000400, true) &&
+          update_freeze(false, true, true, true, 0x90000006, 0, true) &&
+          !update_freeze(false, true, true, true, 0x90000006, 0),
+          "a cutscene freezes only with [Debug] CutsceneFreeze");
+    check(unavailable(Reason::None, true, false, true, 0x10000002, 0) == Reason::None &&
+          unavailable(Reason::None, true, true, true, 0x10000002, 0) == Reason::Scene &&
+          unavailable(Reason::None, true, true, true, 0x10000002, 0, true) == Reason::None,
+          "the photo camera is available in cutscenes; the freeze only with the debug option");
     check(session_end(0, 0, false, true, true, true, false, true) == End::CameraChanged &&
           session_end(0, 0, false, false, false, true, false, true) == End::PawnDied,
           "pawn or camera replacement and pawn death clear the photo session");
@@ -136,7 +153,8 @@ int main() {
           hud_line_to_keep(26, true) == 0, "only a line with HUD units alone keeps running during the freeze");
     const auto masks = freeze_masks(0x400000);
     check(!(masks.orMask & 0x400000) && !(masks.andMask & 0x400000) && !(masks.andMask & cameraStop) &&
-          (masks.orMask & 0x00200000) && freeze_masks(0).orMask == photoWorldStop && freeze_masks(0).andMask == ~cameraStop,
+          (masks.orMask & 0x00200000) && freeze_masks(0).orMask == (photoWorldStop | sceneryStop) &&
+          freeze_masks(0, true).orMask == (photoWorldStop | sceneryStop | chainEffectStop) && freeze_masks(0).andMask == ~cameraStop,
           "the HUD line is left out of the freeze while every other world line still stops");
     {
         // The units on the cockpit's line 27 in the 0.12.6 log (story mode, solo).
@@ -243,5 +261,41 @@ int main() {
           !camera_handoff(true, false, true, true) && !camera_handoff(true, true, false, true) &&
           !camera_handoff(true, true, true, false),
           "world freeze and photo framing follow a primary viewport switch for the same local player");
-    std::puts("69 checks passed");
+    {
+        PanelAuto s;
+        auto r = panel_auto(true, true, true, false, View::Native, s);
+        check(r.freeze && r.free && !r.release, "opening the panel freezes the world and starts the free camera");
+        r = panel_auto(false, true, true, true, View::Free, s);
+        check(r.freeze && r.release && !r.free && !s.froze && !s.freed, "closing the panel undoes both");
+        r = panel_auto(true, true, true, true, View::Fixed, s);
+        check(!r.freeze && !r.free, "an existing freeze or photo camera is left alone on open");
+        r = panel_auto(false, true, true, true, View::Fixed, s);
+        check(!r.freeze && !r.release, "and is kept on close");
+        panel_auto(true, true, false, false, View::Native, s);
+        r = panel_auto(false, true, false, false, View::Native, s);
+        check(!r.freeze && !r.release, "a world unfrozen by hand while open is not toggled back on close");
+        r = panel_auto(true, false, false, false, View::Native, s);
+        check(!r.freeze && !r.free && !r.release, "both options off change nothing");
+    }
+    {
+        using H = HoldStep;
+        check(cutscene_hold_step(false, true, true, 4, 0) == H::Start && cutscene_hold_step(false, true, true, 0xa, 0) == H::None &&
+              cutscene_hold_step(false, false, true, 4, 0) == H::None,
+              "a cutscene freeze pauses the event stream only while it plays");
+        check(cutscene_hold_step(true, true, true, 5, 0) == H::Keep && cutscene_hold_step(true, true, true, 6, 0) == H::Keep,
+              "the event time is held while frozen");
+        check(cutscene_hold_step(true, false, true, 6, 0) == H::Resume && cutscene_hold_step(true, false, true, 5, 100) == H::Wait &&
+              cutscene_hold_step(true, false, true, 5, 2500) == H::Drop && cutscene_hold_step(true, false, true, 4, 0) == H::Drop,
+              "unfreezing resumes a paused stream, waits for one still pausing, and gives up after 2 s");
+        check(cutscene_hold_step(true, true, false, 0, 0) == H::Drop && cutscene_hold_step(false, true, false, 0, 0) == H::None,
+              "a cutscene that ended or was skipped drops the hold");
+    }
+    check(cutscene_seek(100, 30, 500) == 130 && cutscene_seek(10, -30, 500) == 0 && cutscene_seek(490, 30, 500) == 500 &&
+              cutscene_seek(100, 30, 0) == 130,
+          "cutscene seeking stays inside the scene (an unknown length leaves the end open)");
+    check(cutscene_time(0) == 0 && cutscene_time(45) == 1.5f, "cutscene frames run at 30 per second");
+    check(cutscene_audio(true, 1) == CutsceneAudio::Pause && cutscene_audio(false, .5f) == CutsceneAudio::Pause &&
+              cutscene_audio(false, 1) == CutsceneAudio::Play,
+          "the voices stop while the cutscene is frozen or slowed");
+    std::puts("86 checks passed");
 }
