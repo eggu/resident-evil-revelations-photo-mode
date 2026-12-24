@@ -226,14 +226,45 @@ void follow_camera(BYTE *unit) {
     ((void(__attribute__((thiscall)) *)(BYTE *))kInfiniteLightMove)(unit);
 }
 
+// A model's own detail level, bits 9..12 of uModel +0x108: 1 finest, 2, 4 coarsest, all set = by distance to the
+// camera (the model draw at 0xc7a8fa). While the photo mode is on, playable characters, other NPCs and weapons keep
+// the finest; only models on automatic are changed, and they are given back in the scan after it ends. Enemies are
+// left alone: their manager (0x579bf0) writes this level itself.
+constexpr uintptr_t kModelDti = 0x11e0e64, kNpcDti = 0x117b4b8, kActorModelDti = 0x11e2024, kAttachModelDti = 0x11853c4;
+constexpr LONG kDetailBits = 0x1e00, kDetailFinest = 0x200;
+std::vector<const BYTE *> detailed; // game thread only
+bool detail_known() {
+    static const bool known = [] {
+        constexpr unsigned char bytes[] = {0x8b, 0x83, 0x08, 0x01, 0x00, 0x00, 0xc1, 0xe0, 0x13, 0xc1, 0xf8, 0x1c};
+        return game::image_has(0xc7a8fa, sizeof bytes) && !memcmp((const void *)0xc7a8fa, bytes, sizeof bytes);
+    }();
+    return known;
+}
+void keep_detail(BYTE *unit, uintptr_t type, bool on) {
+    auto *flags = (volatile LONG *)(unit + 0x108);
+    if (!on) {
+        if (std::find(detailed.begin(), detailed.end(), unit) != detailed.end() && derives(type, kModelDti) &&
+            (*flags & kDetailBits) == kDetailFinest)
+            InterlockedOr(flags, kDetailBits);
+        return;
+    }
+    if (!derives(type, kNpcDti) && !derives(type, kWeaponDti) && !derives(type, kActorModelDti) && !derives(type, kAttachModelDti)) return;
+    if ((*flags & kDetailBits) != kDetailBits) return;
+    InterlockedAnd(flags, ~(kDetailBits & ~kDetailFinest));
+    if (detailed.empty()) panel::log_line("Full model detail for characters and weapons on");
+    if (std::find(detailed.begin(), detailed.end(), unit) == detailed.end()) detailed.push_back(unit);
+}
+
 void scan(bool frozen) {
     const BYTE *found[2] = {};
     Filters f{};
     const bool lights = frozen && camera_light_move_known();
+    const bool detail = photoOn.load(), details = detail_known() && (detail || !detailed.empty());
     each_unit([&](BYTE *unit) {
         if (lights) follow_camera(unit);
         const uintptr_t type = dti_of(unit);
         if (!type) return;
+        if (details) keep_detail(unit, type, detail);
         if (derives(type, kPlayerDti)) {
             const int role = at<int>(unit, 0xe30);
             if ((role == 1 || role == 2) && !found[role - 1]) found[role - 1] = unit;
@@ -247,6 +278,10 @@ void scan(bool frozen) {
             }
         }
     });
+    if (!detail && !detailed.empty()) {
+        detailed.clear();
+        panel::log_line("Full model detail off");
+    }
     gui_overlays();
     for (unsigned i = 0; i < 2; ++i) actors[i].store(found[i]);
     // One line whenever what the scan finds changes: tells from one session whether characters and filters are reachable.
@@ -625,7 +660,6 @@ void refresh_skips() {
 // gets the same rigid move about the character; the value the engine had is kept and written back when the move
 // ends, and a value the engine wrote meanwhile becomes the new original (so it does not matter whether a pass
 // rebuilds joints from the model matrix).
-constexpr uintptr_t kModelDti = 0x11e0e64;
 struct Placed { float *m; float original[16], written[16]; };
 std::vector<Placed> placed[2];
 const BYTE *placedActor[2];
@@ -722,7 +756,7 @@ void make_dof_targets(BYTE *unit) {
 // The unit list is walked only while the photo mode is on, and once after it ends to give back what it still holds
 // (filter values, the engine DOF draw bits, a placement). Play without the photo mode reads nothing.
 bool tick_needed(bool photo) {
-    if (photo || placedActor[0] || placedActor[1]) return true;
+    if (photo || placedActor[0] || placedActor[1] || !detailed.empty()) return true;
     for (const auto &d : drawnByUs)
         if (d.unit) return true;
     for (const BYTE *unit : subtitlesHidden)
