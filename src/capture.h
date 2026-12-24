@@ -243,7 +243,7 @@ inline unsigned hud_layer(const std::uint8_t *withHud, const std::uint8_t *witho
 // Time of a quality capture, counted the way it runs (0.13.0 log, 3440x1440: a readback takes 90 to 230 ms,
 // about 35 ms per native megapixel; the PNG encode about 220 ms per output megapixel).
 struct CapturePlan {
-    unsigned tiles = 1, samples = 1, lensSamples = 0; // lensSamples > 0: depth of field by aperture
+    unsigned tiles = 1, samples = 1, lensSamples = 0, lensFrames = 2; // lensSamples > 0: depth of field by aperture
     double nativeMegapixels = 0, outputMegapixels = 0;
     bool hudLayer = false, diagnostics = false;
 };
@@ -259,7 +259,7 @@ inline double estimate_capture_ms(const CapturePlan &p, double frameMs, double r
         if (p.diagnostics) { frames += 8; reads += 3; } // motion blur warmup comparison
     }
     if (p.lensSamples) {
-        frames += p.tiles * (2.0 * p.lensSamples + 1);
+        frames += p.tiles * (double(p.lensFrames) * p.lensSamples + 1);
         reads += p.tiles;
     } else if (combined) {
         frames += 3.0 * p.tiles * p.samples; // 2 warmup frames and the read frame per render

@@ -1,6 +1,7 @@
 #pragma once
 #include <d3d9.h>
 #include "capture.h"
+#include "photo_exif.h"
 #include <cstdint>
 #include <atomic>
 #include <functional>
@@ -21,5 +22,7 @@ HRESULT save_png(const Image &image, const std::wstring &folder, std::wstring &f
 using PngRow = std::function<HRESULT(unsigned, std::uint8_t *)>;
 HRESULT save_png_rows(unsigned width, unsigned height, const std::wstring &folder, std::wstring &file,
                       const wchar_t *label, const PngRow &writeRow, const std::atomic<bool> *cancel = nullptr);
+// The camera data written into the photos saved from now on.
+void set_photo_info(PhotoInfo info);
 void report_capture_cost(ULONGLONG start, std::size_t pixelBytes, std::size_t accumulationBytes);
 }

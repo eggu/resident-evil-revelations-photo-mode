@@ -104,6 +104,18 @@ inline bool dofSliderActive{}, halfShutter{};
 inline DWORD dofEditedAt{};
 inline bool apertureSession{};
 inline std::atomic<unsigned> jitterSample{};
+// Fast lens photos: the game thread steps through the samples (sampleRun of them, 0: the capture sets them itself).
+inline std::atomic<unsigned> sampleRun{}, gameFrames{}, gameThread{}, foreignProjections{};
+inline bool fastLens{}, runLens{}; // this shot
+inline unsigned runStart{};
+// Weighted fast photos (cat eye, swirl, fringe): which game frame each picture shows, found with one shifted frame.
+inline std::atomic<unsigned> markTick{};                                // the shifted game frame, 0: none
+inline std::atomic<bool> markNow{};                                    // this game frame is the shifted one
+inline std::atomic<bool> pathOn{};                                      // jitterSample counts along lensPath
+inline std::array<std::atomic<std::uint16_t>, photo::maxLensSamples> lensPath{};
+inline unsigned presents{}, pictureOffset{}, runTick{}, syncStep{};     // picture's game frame: presents + pictureOffset
+inline bool synced{};
+inline unsigned picture_tick() { return presents + pictureOffset; }
 // Lens state read by the projection hook: aperture samples or the two-eye focus probe.
 inline std::atomic<bool> lensActive{}, focusProbe{};
 inline std::atomic<float> lensFNumber{2.8f}, lensBoost{4}, lensFocus{}, probeSign{}, probeBaseline{}, probeP00{};
@@ -282,7 +294,11 @@ void capture_tile_frame(photo::Image &image);
 void focus_frame(const State &state, photo::Image &image);
 // Depth of field (panel_dof.cpp)
 bool photo_active(const State &state);
+inline photo::TileSettings lens_shot_settings(bool aperture, bool fast) { return aperture && fast ? captureSettings.fast_lens() : captureSettings; }
 LensPlan lens_plan(unsigned width);
+// One frame per lens sample, and no downsample tiles.
+inline bool fast_lens_shot() { return captureSettings.lensMode == photo::TileSettings::Fast; }
+unsigned shot_lens_samples(unsigned width, const photo::TileLayout &shot, bool fast);
 photo::DofMode current_dof_mode(const State &state);
 void update_dof(const State &state, Shot shot);
 bool half_preview();

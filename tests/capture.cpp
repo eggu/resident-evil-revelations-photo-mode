@@ -355,6 +355,20 @@ int main() {
         CapturePlan lens = plain;
         lens.lensSamples = 48;
         check(estimate_capture_ms(lens, 16.7) > ms + 4 * 48 * 2 * 16.7 * .9, "lens samples count two frames each");
+        CapturePlan quick = lens;
+        quick.lensFrames = 1;
+        check(std::abs(estimate_capture_ms(lens, 16.7) - estimate_capture_ms(quick, 16.7) - 4 * 48 * 16.7) < 1, "a fast lens photo saves one frame per sample");
+        TileSettings down;
+        down.downsample = true, down.grid = 1;
+        const auto fast = down.fast_lens();
+        check(fast.render_grid() == 1 && !fast.downsample && down.render_grid() == 2, "a fast lens photo replaces the 2x downsample");
+        for (const unsigned portrait : {0u, 1440u}) {
+            const auto a = frame_layout(3440, 1440, 1, 1240, 0, 960, 1440, portrait), b = frame_layout(3440, 1440, 2, 1240, 0, 960, 1440, portrait);
+            check(a.outW == b.outW / 2 && a.outH == b.outH / 2, "the fast photo has the size of the downsampled one");
+        }
+        TileSettings large;
+        large.grid = 3;
+        check(large.fast_lens().render_grid() == 3, "2x and 3x photos keep their tiles");
         check(calibrated_estimate(6000, 5000, 15000) == 18000 && calibrated_estimate(6000, 5000, 100000) == 24000 &&
               calibrated_estimate(6000, 0, 0) == 6000, "the last measured capture corrects the estimate within 0.5x to 4x");
     }

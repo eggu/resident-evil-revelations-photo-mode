@@ -1,8 +1,13 @@
 #pragma once
 #include "camera.h"
+#include <cstddef>
+#include <cstdint>
 
-// Engine side of the photo mode for Resident Evil Revelations Steam 13298487 (rerev.exe 0x65a78e7e).
+// Engine side of the photo mode for Resident Evil Revelations (addresses from Steam 13298487, rerev.exe 0x65a78e7e).
+// No build check: every site is byte-checked before use, so another build loses only the features whose sites differ.
 namespace game {
+// The address range lies inside the loaded rerev.exe image (based at 0x400000), so its bytes can be read.
+bool image_has(uintptr_t address, size_t size);
 struct Status {
     bool cameraHooks, tickHook, renderHook; // installed after the byte checks
     bool gameplay;                          // the main viewport has a camera

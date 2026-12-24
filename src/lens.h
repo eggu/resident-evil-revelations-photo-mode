@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
+#include <utility>
 #include <vector>
 
 // Depth of field by aperture accumulation: every sample moves the eye across the lens disk and
@@ -96,14 +97,15 @@ inline float coc_pixels(float radius, float p00, unsigned width, float focus, fl
 
 // Each lens sample draws one copy of a highlight; the copies spread over the blur disc about
 // 0.886 * diameter / sqrt(samples) apart. The count fills the disc to about 8 px between copies so a point light
-// reads as one disc, not a cluster of dots; small blurs stay quick (diameter / 2).
-constexpr float lensCopySpacing = 8;
+// reads as one disc, not a cluster of dots. Small blurs need an outline more than density: 18 samples of a circle look
+// like a heart (notch above, one point below) whatever the shape, so they get 4 per pixel of diameter up to 48.
+constexpr float lensCopySpacing = 8, lensOutlineSamples = 48;
 inline float lens_copy_spacing(float cocPixels, unsigned samples) {
     return .886f * cocPixels / std::sqrt(float(std::max(samples, 1u)));
 }
 inline unsigned lens_samples_for(float cocPixels) {
     const float filled = .785f * (cocPixels / lensCopySpacing) * (cocPixels / lensCopySpacing);
-    const float wanted = std::ceil(std::max(cocPixels * .5f, filled));
+    const float wanted = std::ceil(std::max({cocPixels * .5f, filled, std::min(cocPixels * 4, lensOutlineSamples)}));
     return unsigned(std::clamp(wanted, float(minLensSamples), float(maxLensSamples)));
 }
 
@@ -141,14 +143,15 @@ inline float blade_radius(float angle, const BokehSettings &b) {
     return polygon + (1 - polygon) * std::clamp(b.roundness, 0.f, 1.f);
 }
 
-// A star with points where the blades would have corners; the valleys sit at 0.4 (roundness 0) up to 1 (circle).
+// A star with points where the blades would have corners; the valleys sit at 0.45 (depth 0) down to 0.25 (depth 1). The
+// depth shares the blades' roundness setting, so no value may turn the star into a circle.
 inline float star_radius(float angle, const BokehSettings &b) {
     constexpr float pi = 3.14159265f;
     const int n = std::clamp(b.blades, 5, 9);
     const float segment = 2 * pi / n, half = segment / 2;
     float a = std::fmod(angle - b.rotation * pi / 180, segment);
     if (a < 0) a += segment;
-    const float valley = .4f + .6f * std::clamp(b.roundness, 0.f, 1.f);
+    const float valley = .45f - .2f * std::clamp(b.roundness, 0.f, 1.f);
     return valley + (1 - valley) * std::fabs(a - half) / half;
 }
 
@@ -233,13 +236,59 @@ inline float highlight_compress(float luminance, float s) { return 1 / (1 + s * 
 
 // Colour fringe weights of a lens sample at `rim` (0 centre .. 1 edge): green edges drop red and blue at the rim,
 // magenta edges drop green, over the outer 15 % of the opening at full strength.
+// Mirrors the accumulation shader, which takes the rim of each pixel's own bokeh and divides by the kept weight.
 struct ChannelWeights { float r, g, b; };
+inline float fringe_limit(float fringe) { return 1 - .15f * std::min(std::fabs(fringe), 1.f); }
 inline ChannelWeights fringe_weights(float rim, float fringe) {
     if (fringe == 0) return {1, 1, 1};
-    const float limit = 1 - .15f * std::min(std::fabs(fringe), 1.f);
+    const float limit = fringe_limit(fringe);
     const float kept = std::clamp((limit + .03f - rim) / .06f, 0.f, 1.f);
     return fringe > 0 ? ChannelWeights{kept, 1, kept} : ChannelWeights{1, kept, 1};
 }
+
+// Weighted fast photos: one game frame is rendered shifted by half a picture, and `change` is how far each following
+// picture is from the one before it all. Returns the shifted picture, or -1 when none stands out.
+inline int marked_picture(const float *change, int count) {
+    const int top = int(std::max_element(change, change + count) - change);
+    float second = 0;
+    for (int i = 0; i < count; ++i)
+        if (i != top) second = std::max(second, change[i]);
+    return change[top] > 1 && change[top] > 2 * second ? top : -1;
+}
+
+// The weights depend on the sample itself: its frame must be known. Otherwise any run of consecutive frames that holds each
+// sample once gives the same average, whatever the renderer's delay.
+inline bool sample_weighted(const BokehSettings &b) {
+    return b.swirl > 0 || b.fringe != 0 || Bokeh(b.shape) == Bokeh::CatEye;
+}
+// The order a fast photo renders weighted samples in: neighbours on the lens follow each other (a Hilbert curve), so a
+// picture weighed as the sample before or after its own gets nearly the same weight.
+inline std::vector<std::uint16_t> lens_path(unsigned count, const BokehSettings &b) {
+    constexpr unsigned side = 256;
+    const float reach = swirl_reach(b.swirl) * 1.0001f;
+    std::vector<std::pair<unsigned, std::uint16_t>> keys(count);
+    for (unsigned i = 0; i < count; ++i) {
+        const auto s = lens_sample(i, count, 1, b);
+        const auto cell = [&](float v) { return std::min(unsigned(std::max(v / reach + 1, 0.f) * side / 2), side - 1); };
+        unsigned x = cell(s.ux), y = cell(s.uy), key = 0;
+        for (unsigned bit = side / 2; bit; bit /= 2) {
+            const bool right = x & bit, up = y & bit;
+            key += bit * bit * ((right ? 3 : 0) ^ (up ? 1 : 0));
+            if (!up) {
+                if (right) x = side - 1 - x, y = side - 1 - y;
+                std::swap(x, y);
+            }
+        }
+        keys[i] = {key, std::uint16_t(i)};
+    }
+    std::sort(keys.begin(), keys.end());
+    std::vector<std::uint16_t> path(count);
+    for (unsigned i = 0; i < count; ++i) path[i] = keys[i].second;
+    return path;
+}
+constexpr unsigned lensAntialiasSamples = 32; // enough positions inside a pixel to replace a 2x downsample
+// `ticks` game frames passed between the first and the last of `samples` pictures: one each, give or take the thread phase.
+inline bool sample_run_complete(unsigned samples, unsigned ticks) { return ticks + 2 >= samples && ticks <= samples; }
 
 // Shaped bokeh needs more samples for clean edges; the swirl samples a wider opening that each pixel only partly uses.
 inline unsigned bokeh_samples(unsigned samples, const BokehSettings &b) {
@@ -248,6 +297,15 @@ inline unsigned bokeh_samples(unsigned samples, const BokehSettings &b) {
     const float reach = swirl_reach(b.swirl);
     scale *= reach * reach; // the frame centre keeps only the unit disc of the wider opening
     return std::min(unsigned(samples * scale), maxLensSamples);
+}
+// Samples of a photo. High quality puts the copies of a point three pixels apart, so a large bokeh has no dots; blurs
+// that the fast count already fills keep it.
+constexpr float highQualitySpacing = 3;
+inline unsigned photo_lens_samples(float cocPixels, const BokehSettings &b, bool highQuality) {
+    const unsigned fast = bokeh_samples(lens_samples_for(cocPixels), b);
+    if (!highQuality) return fast;
+    const float across = cocPixels / highQualitySpacing, reach = swirl_reach(b.swirl);
+    return std::max(fast, unsigned(std::min(.785f * across * across * reach * reach, float(maxLensSamples))));
 }
 
 // Row-vector D3D matrix (clip = view * P): P[row][col] = m[row * 4 + col]. Moves the eye by (dx, dy)

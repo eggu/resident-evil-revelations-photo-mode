@@ -11,14 +11,14 @@
 namespace photo {
 namespace {
 IDirect3DDevice9 *owner;
-IDirect3DTexture9 *frame, *sums[2];
-IDirect3DPixelShader9 *addShader, *resolveShader;
+IDirect3DTexture9 *frame, *sums[2], *keptSums[2];
+IDirect3DPixelShader9 *addShader, *keptShader, *resolveShader;
 IDirect3DStateBlock9 *states;
 D3DSURFACE_DESC size{};
 D3DFORMAT sumFormat = D3DFMT_UNKNOWN;
 unsigned current, count;
 float highlight; // the running sum's highlight boost strength
-float tintSum[3]; // per channel, for the colour fringe normalisation in the resolve
+float fringeSide; // of the running sum, for the resolve
 HRESULT shaderStatus = S_FALSE;
 
 template<class T> void release(T *&object) {
@@ -32,17 +32,21 @@ template<class T> void release(T *&object) {
 // toward the edges a pixel accepts an ellipse squeezed along the radius and stretched around the centre up to the
 // reach, so the bokeh there turns into arcs around the centre (swirly lenses). Shapes are tested on the unit disc.
 // Cat eye: toward the edges a pixel accepts only the lens positions inside a second unit circle shifted out along the
-// radius (the lens barrel clipping the opening), so the bokeh there is lens-shaped, flattened toward the centre.
-// Tint: the colour fringe keeps or drops channels of the samples at the lens rim.
+// radius (the lens barrel clipping the opening), so the bokeh there is lens-shaped, flattened toward the centre. With
+// swirl it clips the swirl's ellipse, which is squeezed that much less: the two together are as thin as the thinner one
+// alone (both in full left no lens sample at the corners).
+// Tint: the colour fringe drops channels of the samples at the rim of the pixel's own bokeh. How many it drops differs
+// over the picture (swirl, cat eye), so the weight those channels keep is summed per pixel too (keptMain).
 constexpr char addSource[] = R"(
 sampler2D previous : register(s0);
 sampler2D scene : register(s1);
 float4 control : register(c0); // x: keep the previous sum, y: picture aspect, z: highlight (Karis) weighting, w: cat eye
-float4 tint : register(c1);    // rgb: colour fringe, w: highlight boost strength
+float4 tint : register(c1);    // x: 1 green edges, -1 magenta, 0 none, y: rim that keeps every channel, w: highlight boost strength
 float4 lens : register(c2);    // xy: unit-disc lens position (y up, scaled by the reach), z: swirl, w: reach
 float4 window : register(c3);  // the tile in the whole picture: left, top, width, height
 float4 frame : register(c4);   // the photo frame in the whole picture (same units)
-float4 main(float2 uv : TEXCOORD0) : COLOR0 {
+// The sample's light, its weight (w) and the part of the weight the fringe leaves the channels at the rim.
+float4 lensSample(float2 uv, out float kept) {
     float3 srgb = saturate(tex2D(scene, uv).rgb);
     float3 rgb = lerp(srgb / 12.92, pow((srgb + .055) / 1.055, 2.4), step(.04045, srgb));
     float weight = 1.0 / (1.0 + control.z * dot(rgb, float3(.2126, .7152, .0722)));
@@ -51,27 +55,44 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
     float d = length(p);
     float edge = saturate((d / (.5 * length(float2(control.y, 1))) - .1) / .9), t = lens.z * edge;
     float squash = lerp(1, .12, t), stretch = lerp(1, lens.w, t);
+    squash = control.w > 0 ? min(squash / (1 - .65 * edge), 1) : squash;
     float2 n = d > 1e-4 ? p / d : float2(1, 0);
-    float radial = dot(lens.xy, n) / squash, tangent = (lens.x * n.y - lens.y * n.x) / stretch;
-    weight *= lens.z > 0 ? saturate((1.04 - (radial * radial + tangent * tangent)) / .08) : 1;
-    float2 eye = lens.xy - n * (1.3 * edge);
+    float2 warped = float2(dot(lens.xy, n) / squash, (lens.x * n.y - lens.y * n.x) / stretch);
+    weight *= lens.z > 0 ? saturate((1.04 - dot(warped, warped)) / .08) : 1;
+    float2 eye = warped - float2(1.3 * edge, 0);
     weight *= control.w > 0 ? saturate((1.04 - dot(eye, eye)) / .08) : 1;
     rgb /= 1 - tint.w * dot(rgb, float3(.2126, .7152, .0722));
-    return tex2D(previous, uv) * control.x + float4(rgb * weight * tint.rgb, weight);
+    float keep = tint.x == 0 ? 1 : saturate((tint.y + .03 - length(warped)) / .06);
+    kept = weight * keep;
+    float3 channels = tint.x > 0 ? float3(keep, 1, keep) : float3(1, keep, 1);
+    return float4(rgb * weight * channels, weight);
+}
+float4 main(float2 uv : TEXCOORD0) : COLOR0 {
+    float kept;
+    float4 light = lensSample(uv, kept);
+    return tex2D(previous, uv) * control.x + light;
+}
+float4 keptMain(float2 uv : TEXCOORD0) : COLOR0 {
+    float kept;
+    lensSample(uv, kept);
+    return tex2D(previous, uv).r * control.x + kept;
 }
 )";
 constexpr char resolveSource[] = R"(
 sampler2D sum : register(s0);
-float4 norm : register(c0); // rgb: per-channel normalisation of the colour fringe, w: highlight boost strength
+sampler2D keptSum : register(s1);
+float4 norm : register(c0); // x: colour fringe side (as tint.x), w: highlight boost strength
 float4 main(float2 uv : TEXCOORD0) : COLOR0 {
     float4 total = tex2D(sum, uv);
-    float3 rgb = total.a > 0 ? total.rgb / total.a * norm.rgb : 0;
+    float kept = norm.x == 0 ? total.a : tex2D(keptSum, uv).r;
+    float3 weights = norm.x > 0 ? float3(kept, total.a, kept) : float3(total.a, kept, total.a);
+    float3 rgb = total.rgb / max(weights, 1e-6);
     rgb = saturate(rgb / (1 + norm.w * dot(rgb, float3(.2126, .7152, .0722))));
     rgb = lerp(rgb * 12.92, 1.055 * pow(rgb, 1.0 / 2.4) - .055, step(.0031308, rgb));
     return float4(rgb, 1);
 }
 )";
-HRESULT compile(IDirect3DDevice9 *device, const char *source, size_t length, IDirect3DPixelShader9 *&shader) {
+HRESULT compile(IDirect3DDevice9 *device, const char *source, size_t length, IDirect3DPixelShader9 *&shader, const char *entry = "main") {
     using Compile = decltype(&D3DCompile);
     HRESULT result = HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
     for (const auto *name : {L"d3dcompiler_47.dll", L"d3dcompiler_43.dll"}) {
@@ -81,7 +102,7 @@ HRESULT compile(IDirect3DDevice9 *device, const char *source, size_t length, IDi
         Compile function{};
         memcpy(&function, &address, sizeof function);
         ID3DBlob *code = nullptr, *errors = nullptr;
-        result = function ? function(source, length, "RERev Photo Mode lens", nullptr, nullptr, "main", "ps_3_0",
+        result = function ? function(source, length, "RERev Photo Mode lens", nullptr, nullptr, entry, "ps_3_0",
                                      D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors)
                           : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
         if (errors && FAILED(result)) panel::log_line(static_cast<const char *>(errors->GetBufferPointer()));
@@ -100,18 +121,23 @@ HRESULT prepare_draw(IDirect3DDevice9 *device) {
     return states ? D3D_OK : device->CreateStateBlock(D3DSBT_ALL, &states);
 }
 
+void release_sums() {
+    for (auto &t : sums) release(t);
+    for (auto &t : keptSums) release(t);
+}
+
 HRESULT prepare(IDirect3DDevice9 *device, const D3DSURFACE_DESC &desc) {
     const HRESULT prepared = prepare_draw(device);
     if (FAILED(prepared)) return prepared;
     if (shaderStatus == S_FALSE) {
         shaderStatus = compile(device, addSource, sizeof addSource - 1, addShader);
+        if (SUCCEEDED(shaderStatus)) shaderStatus = compile(device, addSource, sizeof addSource - 1, keptShader, "keptMain");
         if (SUCCEEDED(shaderStatus)) shaderStatus = compile(device, resolveSource, sizeof resolveSource - 1, resolveShader);
     }
     if (FAILED(shaderStatus)) return shaderStatus;
     if (frame && desc.Width == size.Width && desc.Height == size.Height && desc.Format == size.Format) return D3D_OK;
     release(frame);
-    release(sums[0]);
-    release(sums[1]);
+    release_sums();
     HRESULT result = device->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET, desc.Format, D3DPOOL_DEFAULT,
                                            &frame, nullptr);
     if (FAILED(result)) return result;
@@ -135,6 +161,16 @@ HRESULT prepare(IDirect3DDevice9 *device, const D3DSURFACE_DESC &desc) {
         panel::log_line(line);
     }
     return D3D_OK;
+}
+
+// Only the colour fringe needs the second pair of sums.
+HRESULT prepare_kept(IDirect3DDevice9 *device) {
+    const D3DFORMAT format = sumFormat == D3DFMT_A16B16G16R16F ? D3DFMT_R16F : D3DFMT_R32F;
+    HRESULT result = D3D_OK;
+    for (auto &t : keptSums)
+        if (SUCCEEDED(result) && !t)
+            result = device->CreateTexture(size.Width, size.Height, 1, D3DUSAGE_RENDERTARGET, format, D3DPOOL_DEFAULT, &t, nullptr);
+    return result;
 }
 
 // Draws one full-screen quad into `target`, then restores the engine's targets and states.
@@ -229,16 +265,23 @@ HRESULT accumulate_back_buffer(IDirect3DDevice9 *device, bool reset, const LensW
     const unsigned next = current ^ 1;
     if (SUCCEEDED(result)) result = sums[next]->GetSurfaceLevel(0, &output);
     const float constants[20] = {reset ? 0.f : 1.f, weights.aspect, weights.karis, weights.catEye,
-                                 weights.tint[0], weights.tint[1], weights.tint[2], weights.highlight,
+                                 weights.fringeSide, weights.fringeLimit, 0, weights.highlight,
                                  weights.lensX, weights.lensY, weights.swirl, weights.reach,
                                  weights.window[0], weights.window[1], weights.window[2], weights.window[3],
                                  weights.frame[0], weights.frame[1], weights.frame[2], weights.frame[3]};
     if (SUCCEEDED(result)) result = draw(device, output, addShader, sums[current], frame, constants, nullptr, 5);
+    if (SUCCEEDED(result) && weights.fringeSide != 0) {
+        IDirect3DSurface9 *kept = nullptr;
+        result = prepare_kept(device);
+        if (SUCCEEDED(result)) result = keptSums[next]->GetSurfaceLevel(0, &kept);
+        if (SUCCEEDED(result)) result = draw(device, kept, keptShader, keptSums[current], frame, constants, nullptr, 5);
+        release(kept);
+    }
     if (SUCCEEDED(result)) {
         current = next;
         count = reset ? 1 : count + 1;
         highlight = weights.highlight;
-        for (int c = 0; c < 3; ++c) tintSum[c] = (reset ? 0 : tintSum[c]) + weights.tint[c];
+        fringeSide = weights.fringeSide;
     }
     release(output);
     release(input);
@@ -253,9 +296,8 @@ HRESULT show_accumulation(IDirect3DDevice9 *device) {
     IDirect3DSurface9 *back = nullptr;
     D3DSURFACE_DESC desc{};
     HRESULT result = back_buffer(device, back, desc);
-    float norm[4] = {1, 1, 1, highlight};
-    for (int c = 0; c < 3; ++c) norm[c] = tintSum[c] > 0 ? count / tintSum[c] : 1;
-    if (SUCCEEDED(result)) result = draw(device, back, resolveShader, sums[current], nullptr, norm);
+    const float norm[4] = {fringeSide, 0, 0, highlight};
+    if (SUCCEEDED(result)) result = draw(device, back, resolveShader, sums[current], fringeSide != 0 ? keptSums[current] : nullptr, norm);
     release(back);
     return result;
 }
@@ -264,9 +306,9 @@ unsigned accumulated_samples() { return count; }
 
 void release_accumulation() {
     release(frame);
-    release(sums[0]);
-    release(sums[1]);
+    release_sums();
     release(addShader);
+    release(keptShader);
     release(resolveShader);
     release(states);
     owner = nullptr;

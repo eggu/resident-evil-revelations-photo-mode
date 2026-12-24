@@ -10,7 +10,7 @@ void game_tick(bool frozen, bool photo); // photo: the photo mode is on (panel, 
 // Any thread, for every unit the render call draws while a skip is wanted (game.cpp).
 bool skip_unit(const void *unit);
 
-struct Hidden { bool self, selfWeapon, partner, partnerWeapon, hud, motionBlur; };
+struct Hidden { bool self, selfWeapon, partner, partnerWeapon, hud, motionBlur, cameraLights; };
 void set_hidden(const Hidden &hidden);
 bool partner_available();
 // Moves the player or partner while the world is frozen (zero, or the freeze ending, gives it back).

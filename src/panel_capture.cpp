@@ -95,6 +95,9 @@ void play_shutter() {
 void end_jitter() {
     set_overlays(false);
     jitterCode.store(0);
+    sampleRun.store(0);
+    pathOn.store(false);
+    markTick.store(0);
     preview.active = false;
     lensActive.store(false);
     focusProbe.store(false);
@@ -153,6 +156,8 @@ void clear_capture() {
     extraShiftY.store(0);
     extraFlipY.store(false);
     gpuSample = 0;
+    fastLens = runLens = synced = false;
+    syncStep = 0;
     captureWarmup = 0;
     pillarChecked = false;
     capturePillar = 0;
@@ -177,10 +182,50 @@ void queue_native(unsigned warmup) { queue_frame(photo::grid_layout(tiles->width
 
 void queue_tile() {
     if (!stageTiles) stageTiles = GetTickCount64();
+    const bool weighted = apertureSession && runLens && photo::sample_weighted(lens_bokeh());
+    pathOn.store(weighted);
+    sampleRun.store(apertureSession && runLens && (!weighted || synced) ? sessionSamples : 0);
     queue_frame(tiles->layout, tiles->tile(), tiles->samples, tiles->sample(), 2);
+    runTick = gameFrames.load(); // the frames after this one surely render the new tile and run
+}
+
+// What the photo's EXIF says: the lens and focus of the running shot, distances in metres (the game counts centimetres).
+void describe_photo(const photo::Image &picture, bool lensShot) {
+    static const char *const shapes[] = {"Circle", "Bubble", "Blades", "Cat eye", "Smooth", "Onion", "Star", "Heart"};
+    photo::PhotoInfo info;
+    info.camera = "Resident Evil Revelations";
+    info.software = std::string("RE Revelations Photo Mode ") + versionText;
+    info.focal35 = photo::focal_length_35mm(cameraP00.load());
+    if (lensShot) {
+        const auto b = lens_bokeh();
+        info.fNumber = lensFNumber.load();
+        info.subjectMetres = lensFocus.load() / 100;
+        info.lens = std::string(shapes[std::clamp(b.shape, 0, int(std::size(shapes)) - 1)]) + " bokeh";
+        char text[200];
+        int n = snprintf(text, sizeof text, "%u lens samples, blur x%.1f", sessionSamples, lensBoost.load());
+        const auto add = [&](const char *name, float value) { n += snprintf(text + n, sizeof text - n, ", %s %.2f", name, value); };
+        if (b.swirl > 0) add("swirl", b.swirl);
+        if (b.fringe != 0) add("colour fringe", b.fringe);
+        if (b.squeeze > 1.01f) add("anamorphic", b.squeeze);
+        if (b.highlight > 0) add("highlight boost", b.highlight);
+        info.description = text;
+    }
+    // Everything in focus is a stopped-down lens.
+    if (!lensShot) info.fNumber = 8, info.description = "no depth of field";
+    static const photo::LinearSamples lut;
+    double light = 0;
+    size_t count = 0;
+    for (size_t i = 0; i + 2 < picture.pixels.size(); i += 4 * 101, ++count)
+        light += .0722 * lut.decode[picture.pixels[i]] + .7152 * lut.decode[picture.pixels[i + 1]] + .2126 * lut.decode[picture.pixels[i + 2]];
+    const auto exposure = photo::camera_exposure(info.focal35, info.fNumber, count ? float(light / count / 8191) : .18f);
+    info.shutter = exposure.shutter, info.iso = exposure.iso;
+    if (grade.enabled) info.exposureBias = grade.ev;
+    info.description += ", shutter and ISO estimated";
+    photo::set_photo_info(std::move(info));
 }
 
 void publish_png(const photo::Image &image, const wchar_t *label) {
+    describe_photo(image, false);
     std::wstring file;
     const auto effects = photo_effects();
     const auto frame = photo::frame_rect(image.width, image.height, photo::Aspect(layout.aspect), layout.frameOffset / 100.f);
@@ -233,8 +278,16 @@ void start_encoding(photo::TileFallback fallback, const char *reason) {
     tiles->lensSamples.store(apertureSession);
     tiles->retryOnSeam.store(!seamRetried && tiles->layout.count() > 1 && (!apertureSession || captureSettings.diagnostics));
     if (!stageEncode) stageEncode = GetTickCount64();
+    if (apertureSession && stageTiles) {
+        char line[220];
+        snprintf(line, sizeof line, "Depth of field shot (%s): %u lens samples x %u tile(s), %u frame(s) each, renders %llu ms, "
+                 "projections off the game thread %u", fastLens && runLens ? "fast" : tiles->layout.count() > 1 ? "tiles" : "slow", sessionSamples, tiles->layout.count(), runLens ? 1 : 2 + kEngineSettle,
+                 stageEncode - stageTiles, foreignProjections.load());
+        log_line(line);
+    }
     end_jitter();
     skipBlur.store(false);
+    describe_photo(tiles->reference, apertureSession && fallback == photo::TileFallback::None);
     if (reason) log_line(reason);
     try {
         std::thread([job = tiles, folder = captureDirectory, fallback] {
@@ -354,6 +407,7 @@ void report_stages() {
     }
 }
 
+#ifdef PHOTO_MODE_DEVELOPER
 // One capture, no user steps: the upper and lower tile of the first column are rendered under each
 // variant and their overlap compared; a projection variant that passes is used for the photo.
 void start_seam_lab() {
@@ -446,6 +500,8 @@ void seam_lab_frame(photo::Image &image) {
     queue_lab_tile();
 }
 
+#endif
+
 // Shutter button, photo key and pad: a quick screen PNG when nothing needs several renders,
 // otherwise the frozen quality capture (2x/3x, samples, depth of field).
 bool request_photo(const State &state) {
@@ -463,18 +519,74 @@ bool request_photo(const State &state) {
     return true;
 }
 
+// Renders one game frame shifted by half a picture and finds the picture that shows it, so every later picture's lens
+// sample is known however many frames the renderer lags. The lens stands still meanwhile.
+void sync_lens_run(IDirect3DDevice9 *device) {
+    constexpr int pictures = 6 + kEngineSettle;
+    static photo::Image before;
+    static float change[pictures];
+    static unsigned shown[pictures];
+    photo::Image image;
+    if (const HRESULT hr = read_scene(device, image); FAILED(hr)) return abort_capture(hr, "lens sync readback");
+    if (!syncStep) {
+        before = std::move(image);
+        markTick.store(gameFrames.load() + 2);
+        syncStep = 1;
+        return;
+    }
+    const size_t bytes = std::min(before.pixels.size(), image.pixels.size());
+    double sum = 0;
+    size_t count = 0;
+    for (size_t i = 0; i < bytes; i += 401, ++count) sum += std::abs(int(before.pixels[i]) - int(image.pixels[i]));
+    change[syncStep - 1] = count ? float(sum / count) : 0;
+    shown[syncStep - 1] = presents;
+    if (++syncStep <= unsigned(pictures)) return;
+    const int found = photo::marked_picture(change, pictures);
+    char line[200];
+    if (found >= 0) {
+        pictureOffset = markTick.load() - shown[found];
+        synced = true;
+        snprintf(line, sizeof line, "Lens sync: pictures are %d game frame(s) behind (change %.1f)", int(gameFrames.load() - picture_tick()), change[found]);
+    } else {
+        runLens = false;
+        snprintf(line, sizeof line, "Lens sync: the shifted frame was not found (%.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f); %u frames per sample",
+                 change[0], change[1], change[2], change[3], change[4], change[5], change[6], change[7], 2 + kEngineSettle);
+    }
+    log_line(line);
+    markTick.store(0);
+    syncStep = 0;
+    before = {};
+    queue_tile();
+}
+
 void lens_capture_frame(IDirect3DDevice9 *device, const State &state) {
+    const bool weightedRun = runLens && pathOn.load();
+    if (weightedRun && !synced) return sync_lens_run(device);
+    if (weightedRun && int(picture_tick() - runTick) <= 0) return; // still a picture from before this run
     if (!jitterHits.load())
         return start_encoding(photo::TileFallback::Projection, "Lens sample: gameplay projection did not run; writing native fallback");
+    if (gpuSample == 0) runStart = gameFrames.load();
+    const unsigned shownSample = weightedRun ? lensPath[picture_tick() % sessionSamples].load() : gpuSample;
     const HRESULT added = photo::accumulate_back_buffer(
-        device, gpuSample == 0, lens_weights(gpuSample, sessionSamples, lens_bokeh(), photo::tile_window(jitterLayout, jitterTile.load() & 255),
+        device, gpuSample == 0, lens_weights(shownSample, sessionSamples, lens_bokeh(), photo::tile_window(jitterLayout, jitterTile.load() & 255),
                                          photo::photo_frame(jitterLayout)));
     if (FAILED(added)) return abort_capture(added, "GPU lens accumulation");
     if (++gpuSample < sessionSamples) {
+        if (runLens) return; // the game thread moves on by itself
         jitterSample.store(gpuSample);
         jitterHits.store(0);
         captureWarmup = 1 + kEngineSettle;
         return;
+    }
+    // The lag may differ by one with the threads' phase; more means that a game frame was not shown or shown twice.
+    if (const unsigned ticks = gameFrames.load() - runStart; runLens && !photo::sample_run_complete(sessionSamples, ticks)) {
+        char line[160];
+        snprintf(line, sizeof line, "Fast lens samples: %u game frames for %u pictures; this photo goes on with %u frames per sample",
+                 ticks, sessionSamples, 2 + kEngineSettle);
+        log_line(line);
+        runLens = false;
+        gpuSample = 0;
+        return queue_tile();
     }
     photo::Image image;
     HRESULT hr = photo::show_accumulation(device);
@@ -799,6 +911,7 @@ void before_present(IDirect3DDevice9 *device) {
         nativeWidth = extent.width;
         nativeHeight = extent.height;
     }
+    ++presents;
     // The photo key (P by default, not while typing in the panel) and the pad's Back+RB take a photo
     // exactly like the shutter button.
     static bool held;
@@ -857,8 +970,11 @@ void before_present(IDirect3DDevice9 *device) {
         if (!gameplay) {
             abort_capture(E_ABORT, "gameplay changed during encoding");
         } else if (tiles->result.load() == E_PENDING) {
+#ifdef PHOTO_MODE_DEVELOPER
             if (captureSettings.diagnostics) start_seam_lab();
-            else retry_seam_once();
+            else
+#endif
+            retry_seam_once();
         } else if (tiles->result.load() != S_FALSE) {
             captureResult = tiles->result.load();
             report_stages();
@@ -928,6 +1044,7 @@ void before_present(IDirect3DDevice9 *device) {
                 abort_capture(previousGradeResult, "requested color preview could not be rendered");
                 break;
             }
+#ifdef PHOTO_MODE_DEVELOPER
             if (lab.active) {
                 photo::Image image;
                 const auto hr = read_scene(device, image);
@@ -935,6 +1052,7 @@ void before_present(IDirect3DDevice9 *device) {
                 else seam_lab_frame(image);
                 break;
             }
+#endif
             if (tiles && apertureSession && probe == Probe::None) {
                 if (firstCamera != state.camera || firstView != state.view || memcmp(&firstPose, &state.pose, sizeof firstPose))
                     abort_capture(E_ABORT, "camera or pose changed during lens samples");
@@ -987,12 +1105,13 @@ void before_present(IDirect3DDevice9 *device) {
                 break;
             }
 
-            const auto shotLayout = photo_layout(image.width, image.height, captureSettings.render_grid());
+            apertureSession = current_dof_mode(state) == photo::DofMode::Aperture;
+            fastLens = apertureSession && fast_lens_shot();
+            const auto shotLayout = photo_layout(image.width, image.height, lens_shot_settings(apertureSession, fastLens).render_grid());
             if (!photo::layout_valid(shotLayout)) {
                 abort_capture(E_OUTOFMEMORY, "output exceeds the 72 Mi-pixel streaming limit");
                 break;
             }
-            apertureSession = current_dof_mode(state) == photo::DofMode::Aperture;
             if ((shotLayout.count() > 1 || shotLayout.magnification() != 1 || captureSettings.samples > 1 || apertureSession) &&
                 !photo::stable_for_aa(diff, count)) {
                 // What moved and where (a local cell: an effect or overlay; every cell: the whole frame).
@@ -1009,16 +1128,22 @@ void before_present(IDirect3DDevice9 *device) {
                 }
             }
             try {
-                auto settings = captureSettings;
+                auto settings = lens_shot_settings(apertureSession, fastLens);
                 if (apertureSession) {
+                    runLens = fastLens;
+                    foreignProjections.store(0);
                     // Lens samples replace the jitter samples and are averaged on the GPU (one readback per tile).
                     settings.samples = 1;
-                    sessionSamples = lens_plan(unsigned(image.width * shotLayout.magnification())).samples;
+                    sessionSamples = shot_lens_samples(image.width, shotLayout, fastLens);
                     lensCount.store(sessionSamples);
                     lensFNumber.store(dof.fNumber);
                     lensBoost.store(dof.boost);
                     store_lens_bokeh(dof.bokeh);
                     lensFocus.store(dof.focus);
+                    if (runLens && photo::sample_weighted(dof.bokeh)) {
+                        const auto path = photo::lens_path(std::min(sessionSamples, photo::maxLensSamples), dof.bokeh);
+                        for (size_t i = 0; i < path.size(); ++i) lensPath[i].store(path[i]);
+                    }
                     char line[200];
                     if (verbose_log()) {
                         snprintf(line, sizeof line, "Depth of field aperture capture: samples=%u focus=%.1f f/%.2f x%.1f P00=%.4f "
@@ -1062,6 +1187,13 @@ void before_present(IDirect3DDevice9 *device) {
     if (rawProbe) preview_grade(device, state);
 }
 
+void game_frame() {
+    gameThread.store(GetCurrentThreadId());
+    const unsigned frame = ++gameFrames, run = sampleRun.load();
+    if (run) jitterSample.store(frame % run);
+    markNow.store(frame == markTick.load());
+}
+
 void jitter_projection(const void *camera, float *matrix, uintptr_t caller) {
     if (camera && camera == lensCamera.load() && std::isfinite(matrix[0]) && matrix[0] > 0 && matrix[5] > 0 &&
         std::isfinite(matrix[5])) {
@@ -1089,12 +1221,15 @@ void jitter_projection(const void *camera, float *matrix, uintptr_t caller) {
             focusW = 0;
         } else {
             const float radius = photo::lens_radius(matrix[0], lensFNumber.load(), lensBoost.load());
-            lens = photo::lens_sample(sample % std::max(lensCount.load(), 1u), std::max(lensCount.load(), 1u), radius, lens_bokeh());
+            const unsigned count = std::clamp(lensCount.load(), 1u, photo::maxLensSamples);
+            lens = photo::lens_sample(pathOn.load() ? lensPath[sample % count].load() : sample % count, std::max(lensCount.load(), 1u), radius, lens_bokeh());
         }
         applied = photo::aperture_projection(shaped, lens.x, lens.y, focusW) &&
                   photo::tile_projection(shaped, tileLayout, index, 0, 1, flipY);
         if (applied) {
             photo::pixel_jitter(shaped, lens.jitterX, lens.jitterY, width, height);
+            if (markNow.load())
+                for (unsigned row = 0; row < 4; ++row) shaped[row * 4] += shaped[row * 4 + 3]; // half a picture aside
             std::copy(shaped, shaped + 16, matrix);
         }
     } else applied = photo::tile_projection(matrix, tileLayout, index, sample, samples, flipY);
@@ -1104,6 +1239,7 @@ void jitter_projection(const void *camera, float *matrix, uintptr_t caller) {
         ++projectionConsumers[0]; // RE Revelations: every consumer reads the camera's projection getter
         jitterCaller.store(caller);
         ++jitterHits;
+        if (gameThread.load() != GetCurrentThreadId()) ++foreignProjections;
     }
 }
 

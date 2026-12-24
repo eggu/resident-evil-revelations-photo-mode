@@ -22,7 +22,6 @@
 
 namespace engine {
 namespace {
-constexpr uintptr_t kImageBegin = 0x401000, kImageEnd = 0x400000 + 0xe1a000;
 constexpr uintptr_t kUnits = 0x11e0184;
 constexpr uintptr_t kCoordDti = 0x11e0668, kPlayerDti = 0x117b498, kWeaponDti = 0x1173c70, kFilterDti = 0x11e162c,
                     kToneDti = 0x11e140c, kBloomDti = 0x11e150c, kDofDti = 0x11e156c, kMotionBlurDti = 0x11e15ec;
@@ -59,7 +58,7 @@ template<class T> T at(const void *base, uintptr_t offset) {
 }
 template<class T> void put(void *base, uintptr_t offset, T value) { memcpy((BYTE *)base + offset, &value, sizeof value); }
 template<class T> T va(uintptr_t address) { return *(volatile T *)address; }
-bool in_image(uintptr_t address) { return address >= kImageBegin && address < kImageEnd; }
+bool in_image(uintptr_t address) { return game::image_has(address, 1); }
 
 // Another mod (a dinput8.dll menu watcher) replaces every slot of most uGUI vtables in place with its own thunks, so a
 // vtable in the image whose getter is not `mov eax, imm32; ret` is looked up again in rerev.exe's .rdata on disk,
@@ -123,8 +122,8 @@ bool drawn(const BYTE *unit) { // the sUnit draw pass condition (0x9b485c): stat
 std::atomic<const BYTE *> actors[2]{};
 SRWLOCK placeLock = SRWLOCK_INIT; // character placement wanted by the panel (see place_characters)
 photo::Placement placeWanted[2];
-std::atomic<bool> hide[6]{}; // self, self weapon, partner, partner weapon, hud, motion blur
-enum { HideSelf, HideSelfWeapon, HidePartner, HidePartnerWeapon, HideHud, HideBlur };
+std::atomic<bool> hide[7]{}; // self, self weapon, partner, partner weapon, hud, motion blur, camera-relative lights
+enum { HideSelf, HideSelfWeapon, HidePartner, HidePartnerWeapon, HideHud, HideBlur, HideLight };
 constexpr unsigned kMaxSkipped = 16;
 std::atomic<const void *> skipped[kMaxSkipped]{};
 constexpr unsigned kMaxFilters = 24;
@@ -186,7 +185,7 @@ void gui_overlays() {
         BYTE *notice = at<BYTE *>(gui, 0x104);
         const uintptr_t noticeType = notice ? dti_of(notice) : 0;
         static const unsigned char hideBytes[] = {0x56, 0x8b, 0xf1, 0x8b, 0x86, 0x78, 0x02, 0x00, 0x00};
-        static const bool hideMatches = !memcmp((const void *)kInputNoticeHide, hideBytes, sizeof hideBytes);
+        static const bool hideMatches = game::image_has(kInputNoticeHide, sizeof hideBytes) && !memcmp((const void *)kInputNoticeHide, hideBytes, sizeof hideBytes);
         if (hideMatches && hideHud && noticeType == kInputNoticeDti && at<int>(notice, 0x274))
             ((void(__attribute__((thiscall)) *)(void *))kInputNoticeHide)(notice);
         BYTE *subtitles = at<BYTE *>(gui, 0x780);
@@ -205,10 +204,34 @@ void gui_overlays() {
         if (!seen[i]) subtitlesHidden[i] = nullptr;
 }
 
-void scan() {
+// uGameInfiniteLight's move (vtable slot 9, 0xa9dd60) turns a light with flag 0x10 (+0x30) into a camera-relative
+// one: it rotates the light's direction (+0x230) by the view of sCamera's first viewport camera every frame. The
+// paused engine skips moves, so a frozen world kept the direction of the game camera at the freeze and lit the
+// characters from wherever that was: while frozen the photo mode runs the same move for those lights.
+constexpr uintptr_t kInfiniteLightMove = 0xa9dd60;
+bool camera_light_move_known() {
+    static const bool known = [] {
+        constexpr unsigned char bytes[] = {0xf6, 0x46, 0x30, 0x10, 0x0f, 0x84, 0x0a, 0x01, 0x00, 0x00, 0x8b, 0x15, 0xb8, 0x00, 0x1e, 0x01};
+        return game::image_has(kInfiniteLightMove + 0xa0, sizeof bytes) && !memcmp((const void *)(kInfiniteLightMove + 0xa0), bytes, sizeof bytes);
+    }();
+    return known;
+}
+bool camera_light(const void *unit) {
+    const uintptr_t vtable = at<uintptr_t>(unit, 0);
+    return in_image(vtable) && at<uintptr_t>((const void *)vtable, 9 * 4) == kInfiniteLightMove && (at<unsigned>(unit, 0x30) & 0x10);
+}
+void follow_camera(BYTE *unit) {
+    const unsigned flags = at<unsigned>(unit, 0xc); // the move pass condition (0x9b4b16): state 2 with 0x400 set
+    if ((flags & 7) != 2 || !(flags & 0x400) || !camera_light(unit)) return;
+    ((void(__attribute__((thiscall)) *)(BYTE *))kInfiniteLightMove)(unit);
+}
+
+void scan(bool frozen) {
     const BYTE *found[2] = {};
     Filters f{};
+    const bool lights = frozen && camera_light_move_known();
     each_unit([&](BYTE *unit) {
+        if (lights) follow_camera(unit);
         const uintptr_t type = dti_of(unit);
         if (!type) return;
         if (derives(type, kPlayerDti)) {
@@ -266,6 +289,8 @@ bool skip_unit(const void *unit) {
         for (uintptr_t base : kHudDtis)
             if (derives(type, base)) return true;
     if (hide[HideBlur].load() && derives(type, kMotionBlurDti)) return true;
+    // Its render call (slot 11, 0xa9bdc0) hands the light to its light group: skipped, it lights nothing this frame.
+    if (hide[HideLight].load() && camera_light_move_known() && camera_light(unit)) return true;
     if (!photoOn.load()) return false; // characters and filter units are read only while the photo mode is on
     for (const auto &s : skipped)
         if (s.load() == unit) return true;
@@ -289,8 +314,8 @@ bool skip_unit(const void *unit) {
 }
 
 void set_hidden(const Hidden &h) {
-    const bool values[6] = {h.self, h.selfWeapon, h.partner, h.partnerWeapon, h.hud, h.motionBlur};
-    for (unsigned i = 0; i < 6; ++i) hide[i].store(values[i]);
+    const bool values[7] = {h.self, h.selfWeapon, h.partner, h.partnerWeapon, h.hud, h.motionBlur, h.cameraLights};
+    for (unsigned i = 0; i < 7; ++i) hide[i].store(values[i]);
     refresh_skips();
 }
 bool partner_available() { return actors[1].load() != nullptr; }
@@ -586,7 +611,7 @@ void report_native_dof(const char *reason) {
 namespace engine {
 namespace {
 void refresh_skips() {
-    bool any = hide[HideHud].load() || hide[HideBlur].load();
+    bool any = hide[HideHud].load() || hide[HideBlur].load() || hide[HideLight].load();
     if (photoOn.load()) {
         for (unsigned i = HideSelf; i <= HidePartnerWeapon; ++i) any |= hide[i].load();
         for (const auto &s : skipped) any |= s.load() != nullptr;
@@ -720,7 +745,7 @@ void game_tick(bool frozen, bool photo) {
         return;
     }
     idle = false;
-    scan();
+    scan(frozen);
     place_characters(frozen);
     AcquireSRWLockShared(&scanLock);
     const Filters f = scanned;

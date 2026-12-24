@@ -179,6 +179,43 @@ HRESULT read_frame(IDirect3DDevice9 *device, Image &image, FrameExtent extent) {
     return log_timing("GetRenderTargetData and copy", hr, elapsed(start, stop));
 }
 
+namespace {
+SRWLOCK infoLock = SRWLOCK_INIT;
+PhotoInfo photoInfo;
+
+// Copies the finished PNG to `file` with the camera data after its header, in pieces: a 3x photo is large for a 32-bit game.
+bool copy_with_info(const std::wstring &png, const std::wstring &file, const SYSTEMTIME &taken, unsigned width, unsigned height) {
+    AcquireSRWLockShared(&infoLock);
+    const PhotoInfo info = photoInfo;
+    ReleaseSRWLockShared(&infoLock);
+    char when[24];
+    snprintf(when, sizeof when, "%04u:%02u:%02u %02u:%02u:%02u", unsigned(taken.wYear) % 10000, unsigned(taken.wMonth) % 100,
+             unsigned(taken.wDay) % 100, unsigned(taken.wHour) % 100, unsigned(taken.wMinute) % 100, unsigned(taken.wSecond) % 100);
+    const auto chunk = png_chunk("eXIf", exif_tiff(info, when, width, height));
+    std::vector<BYTE> block(1 << 18);
+    HANDLE in = CreateFileW(png.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (in == INVALID_HANDLE_VALUE) return false;
+    HANDLE out = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    const auto put = [&](const BYTE *data, size_t size) {
+        DWORD written = 0;
+        return WriteFile(out, data, DWORD(size), &written, nullptr) && written == size;
+    };
+    DWORD count = 0;
+    bool ok = out != INVALID_HANDLE_VALUE && ReadFile(in, block.data(), DWORD(pngHeaderBytes), &count, nullptr) &&
+              count == pngHeaderBytes && png_header(block.data()) && put(block.data(), count) && put(chunk.data(), chunk.size());
+    while (ok && (ok = ReadFile(in, block.data(), DWORD(block.size()), &count, nullptr)) && count) ok = put(block.data(), count);
+    CloseHandle(in);
+    if (out != INVALID_HANDLE_VALUE) ok = CloseHandle(out) && ok;
+    return ok;
+}
+}
+
+void set_photo_info(PhotoInfo info) {
+    AcquireSRWLockExclusive(&infoLock);
+    photoInfo = std::move(info);
+    ReleaseSRWLockExclusive(&infoLock);
+}
+
 HRESULT save_png_rows(unsigned width, unsigned height, const std::wstring &folder, std::wstring &file,
                       const wchar_t *label, const PngRow &writeRow, const std::atomic<bool> *cancel) {
     LARGE_INTEGER start, stop;
@@ -210,6 +247,13 @@ HRESULT save_png_rows(unsigned width, unsigned height, const std::wstring &folde
             hr = com;
         }
         if (cancel && cancel->load()) hr = E_ABORT;
+        if (SUCCEEDED(hr)) { // without the camera data the photo itself is still saved
+            const std::wstring tagged = file + L".exif.tmp";
+            if (!copy_with_info(temp, tagged, now, width, height) || !MoveFileExW(tagged.c_str(), temp.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                panel::log_line("Camera data could not be added to the photo");
+                DeleteFileW(tagged.c_str());
+            }
+        }
         if (SUCCEEDED(hr) && !MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_WRITE_THROUGH))
             hr = HRESULT_FROM_WIN32(GetLastError());
     } catch (const std::bad_alloc &) {

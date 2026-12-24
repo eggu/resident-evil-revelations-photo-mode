@@ -13,7 +13,12 @@ LensPlan lens_plan(unsigned width) {
     const float radius = photo::lens_radius(p00, dof.fNumber, dof.boost);
     const float coc = photo::coc_pixels(radius, p00, width, dof.focus, 0);
     return {photo::focal_length_35mm(p00), radius, coc,
-            std::min(photo::bokeh_samples(photo::lens_samples_for(coc), dof.bokeh), photo::accumulation_sample_limit())};
+            std::min(photo::photo_lens_samples(coc, dof.bokeh, captureSettings.lensHighQuality), photo::accumulation_sample_limit())};
+}
+
+unsigned shot_lens_samples(unsigned width, const photo::TileLayout &shot, bool fast) {
+    const unsigned samples = lens_plan(unsigned(width * shot.magnification())).samples;
+    return fast && captureSettings.lens_replaces_downsample() ? std::max(samples, photo::lensAntialiasSamples) : samples;
 }
 
 photo::LensWeights lens_weights(unsigned index, unsigned count, const photo::BokehSettings &bokeh, const photo::TileWindow &window,
@@ -21,8 +26,7 @@ photo::LensWeights lens_weights(unsigned index, unsigned count, const photo::Bok
     photo::LensWeights weights;
     count = std::max(count, 1u);
     const auto sample = photo::lens_sample(index % count, count, 1, bokeh);
-    const auto tint = photo::fringe_weights(sample.rim, bokeh.fringe);
-    weights.tint[0] = tint.r, weights.tint[1] = tint.g, weights.tint[2] = tint.b;
+    weights.fringeSide = bokeh.fringe > 0 ? 1.f : bokeh.fringe < 0 ? -1.f : 0.f, weights.fringeLimit = photo::fringe_limit(bokeh.fringe);
     weights.lensX = sample.ux, weights.lensY = sample.uy, weights.reach = photo::swirl_reach(bokeh.swirl), weights.swirl = std::clamp(bokeh.swirl, 0.f, 1.f);
     weights.highlight = photo::highlight_strength(bokeh.highlight);
     weights.catEye = photo::Bokeh(bokeh.shape) == photo::Bokeh::CatEye ? 1.f : 0.f;
@@ -76,7 +80,7 @@ void update_dof(const State &state, Shot shot) {
             float viewDepth = 0;
             const bool rendered = rendered_view_depth(world, viewDepth);
             static DWORD lastTrackLog;
-            if (now - lastTrackLog >= 3000) {
+            if (verbose_log() && now - lastTrackLog >= 3000) {
                 lastTrackLog = now;
                 char line[200];
                 snprintf(line, sizeof line, "Lock-On focus: point %.1f %.1f %.1f, pose depth %.1f, rendered view depth %.1f%s",
@@ -148,7 +152,7 @@ void update_preview(IDirect3DDevice9 *device, const State &state) {
     if (current_dof_mode(state) != photo::DofMode::Aperture || !previewDof.enabled || (!layout.liveDof && !half))
         return stop_preview("conditions");
     const float p00 = cameraP00.load() ? cameraP00.load() : 1.f;
-    const unsigned width = half ? unsigned(nativeWidth * photo_layout(nativeWidth, nativeHeight, captureSettings.render_grid()).magnification()) : nativeWidth;
+    const unsigned width = half ? unsigned(nativeWidth * photo_layout(nativeWidth, nativeHeight, lens_shot_settings(true, captureSettings.lensMode != photo::TileSettings::Tiles).render_grid()).magnification()) : nativeWidth;
     const float radius = photo::lens_radius(p00, previewDof.fNumber, previewDof.boost);
     const unsigned samples = std::min(photo::bokeh_samples(photo::lens_samples_for(photo::coc_pixels(radius, p00, width, previewDof.focus, 0)),
                                                            previewDof.bokeh), photo::accumulation_sample_limit());
@@ -198,7 +202,7 @@ void update_preview(IDirect3DDevice9 *device, const State &state) {
         // The swirl, fringe and cat eye weights belong to one lens position: skip the frames that may still show the
         // previous one (the capture does the same with its warm-up). RE Revelations applies the projection at its camera
         // tick, kEngineSettle frames later than RE5. Plain bokeh averages the same either way.
-        if (previewDof.bokeh.swirl > 0 || previewDof.bokeh.fringe != 0 || photo::Bokeh(previewDof.bokeh.shape) == photo::Bokeh::CatEye)
+        if (photo::sample_weighted(previewDof.bokeh))
             preview.discard = 1 + kEngineSettle;
     }
     // The next frame renders the next lens position; after the target the last one is kept.

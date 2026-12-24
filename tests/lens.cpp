@@ -111,6 +111,15 @@ int main() {
         }
         check(smoothMean < circleMean / 64 * .97f, "smooth bokeh gathers its samples toward the centre");
         check(onionNearRing > onionOff * 1.5f, "onion-ring bokeh crowds its samples onto concentric rings");
+        BokehSettings swirl = star, cat;
+        swirl.swirl = .5f;
+        cat.shape = int(Bokeh::CatEye);
+        check(!sample_weighted(star) && !sample_weighted({}) && sample_weighted(swirl) && sample_weighted(cat), "only position-dependent weights need to know the frame");
+        check(sample_run_complete(84, 83) && sample_run_complete(84, 82) && sample_run_complete(84, 84) && !sample_run_complete(84, 80) &&
+              !sample_run_complete(84, 0) && !sample_run_complete(84, 90), "a run of samples needs one game frame per picture");
+        BokehSettings deep = star;
+        deep.roundness = 1;
+        check(star_radius(0, deep) == 1 && star_radius(3.14159265f / 6, deep) < star_radius(3.14159265f / 6, star), "more star depth is a deeper star, never a circle");
         check(starInside && starTip && star_radius(0, star) == 1 && star_radius(3.14159265f / 6, star) < .5f,
               "a six-point star keeps its samples inside the points and reaches the tips");
         check(heartInside && heart_radius(-3.14159265f / 2) > heart_radius(3.14159265f / 2) * 1.5f && heart_radius(1.0f) > heart_radius(3.14159265f / 2),
@@ -134,6 +143,74 @@ int main() {
                       near(white, 20, 1e-3f) && back > (1 + 3 * .2f) / 4 + .1f,
                   "the highlight boost leaves a steady pixel as it was and lets a blurred highlight outweigh its dark surroundings");
         }
+        // Mirror of the accumulation shader's swirl and cat eye acceptance at a point of the frame (edge 0 centre .. 1 corner).
+        const auto accepted = [](const LensSample &s, float edge, float angle, float swirl, bool catEye) {
+            const float t = swirl * edge, nx = std::cos(angle), ny = std::sin(angle);
+            float squash = 1 - .88f * t;
+            if (catEye) squash = std::min(squash / (1 - .65f * edge), 1.f);
+            const float radial = (s.ux * nx + s.uy * ny) / squash, tangent = (s.ux * ny - s.uy * nx) / (1 + (swirl_reach(swirl) - 1) * t);
+            const auto inside = [](float x, float y) { return std::clamp((1.04f - x * x - y * y) / .08f, 0.f, 1.f); };
+            const float eye = radial - 1.3f * edge;
+            return (swirl > 0 ? inside(radial, tangent) : 1) * (catEye ? inside(eye, tangent) : 1);
+        };
+        for (const float amount : {0.f, .25f, .5f, .75f, 1.f}) {
+            BokehSettings b;
+            b.shape = int(Bokeh::CatEye), b.swirl = amount;
+            const unsigned count = bokeh_samples(40, b);
+            float least = 1e9f;
+            for (const float edge : {0.f, .2f, .4f, .6f, .8f, .9f, 1.f})
+                for (float angle = 0; angle < 6.28f; angle += .2f) {
+                    float sum = 0;
+                    for (unsigned i = 0; i < count; ++i) sum += accepted(lens_sample(i, count, 1, b), edge, angle, amount, true);
+                    least = std::min(least, sum);
+                }
+            // The fringe's channels are divided by the weight they keep, so some must be left everywhere.
+            float channel = 1e9f;
+            for (const float edge : {0.f, .3f, .6f, .8f, 1.f})
+                for (float angle = 0; angle < 6.28f; angle += .2f) {
+                    float sum = 0;
+                    const float t = amount * edge, squash = std::min((1 - .88f * t) / (1 - .65f * edge), 1.f), stretch = 1 + (swirl_reach(amount) - 1) * t;
+                    for (unsigned i = 0; i < count; ++i) {
+                        const auto s = lens_sample(i, count, 1, b);
+                        const float nx = std::cos(angle), ny = std::sin(angle);
+                        const float rim = std::hypot((s.ux * nx + s.uy * ny) / squash, (s.ux * ny - s.uy * nx) / stretch);
+                        sum += accepted(s, edge, angle, amount, true) * fringe_weights(rim, 1).r;
+                    }
+                    channel = std::min(channel, sum);
+                }
+            check(channel >= 1, "the strongest colour fringe leaves every channel some light up to the corners");
+            check(least >= 3, "cat eye with any swirl keeps lens samples up to the corners (they came out black)");
+        }
+        // A fast photo may weigh a picture as its neighbour in the run: along the path that hardly changes a mask.
+        for (const float amount : {0.f, 1.f}) {
+            BokehSettings b;
+            b.shape = int(Bokeh::CatEye), b.swirl = amount;
+            const unsigned count = bokeh_samples(80, b);
+            const auto path = lens_path(count, b);
+            std::vector<bool> used(count);
+            float wrong[2] = {}, kept = 0;
+            for (unsigned i = 0; i < count; ++i) {
+                check(path[i] < count && !used[path[i]], "the path visits every lens sample once");
+                used[path[i]] = true;
+                for (float angle = 0; angle < 6.28f; angle += .5f) {
+                    const auto weight = [&](unsigned k) { return accepted(lens_sample(k, count, 1, b), .7f, angle, amount, true); };
+                    kept += weight(path[i]);
+                    wrong[0] += std::fabs(weight(path[i]) - weight(path[(i + 1) % count]));
+                    wrong[1] += std::fabs(weight(i) - weight((i + 1) % count));
+                }
+            }
+            std::printf("weighed one sample late, swirl %.0f: path %.0f%%, spiral %.0f%% of the light\n", amount, 100 * wrong[0] / kept, 100 * wrong[1] / kept);
+            check(wrong[0] < wrong[1] * .5f, "the path keeps neighbouring samples together");
+        }
+        const float clear[] = {.1f, .1f, 30, .2f, .1f, .1f}, still[] = {.1f, .1f, .2f, .1f, .1f, .1f}, moved[] = {20, 25, 22, 21, 20, 20};
+        check(marked_picture(clear, 6) == 2 && marked_picture(still, 6) == -1 && marked_picture(moved, 6) == -1,
+              "only a picture that stands out counts as the shifted frame");
+        BokehSettings whole = {}, swirled = {};
+        whole.shape = swirled.shape = int(Bokeh::CatEye), swirled.swirl = 1;
+        check(photo_lens_samples(60, whole, false) == 72 && photo_lens_samples(20, whole, true) == photo_lens_samples(20, whole, false) &&
+                  photo_lens_samples(60, whole, true) == 314 && photo_lens_samples(60, swirled, true) == 1017 &&
+                  photo_lens_samples(5000, swirled, true) == maxLensSamples,
+              "high quality fills a large bokeh and leaves a small one alone");
         BokehSettings swirly;
         swirly.swirl = 1;
         check(bokeh_samples(40, swirly) == 129, "swirl samples a 1.8x opening, so it takes 1.8^2 the samples");
@@ -215,7 +292,7 @@ int main() {
     check(near(c14, 2 * c28, .01f) && near(c56, c28 / 2, .01f) && c14 > c28 && c28 > c56,
           "halving the f-number doubles the blur circle (smaller f blurs more)");
     check(coc_pixels(1, p50, 3440, 200, 200) == 0, "the focus plane has no blur");
-    check(lens_samples_for(1) == minLensSamples && lens_samples_for(40) == 20 && lens_samples_for(5000) == maxLensSamples &&
+    check(lens_samples_for(1) == minLensSamples && lens_samples_for(3) == minLensSamples && lens_samples_for(12) == 48 && lens_samples_for(40) == 48 && lens_samples_for(5000) == maxLensSamples &&
               lens_copy_spacing(200, lens_samples_for(200)) <= lensCopySpacing + .1f && lens_copy_spacing(400, 192) > 20,
           "lens samples follow the blur diameter within bounds");
     check(near(capture_seconds(4, 50, 2, 60, .3f), 4 * (100.f / 60 + .3f), 1e-3f), "time estimate scales with tiles and samples");

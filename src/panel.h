@@ -19,7 +19,7 @@ namespace panel {
 enum Action { Free = 1, Freeze = 2, Hud = 4, Fixed = 8, ResetCamera = 16, PadReset = 32, HideSelf = 64, HidePartner = 128,
               Shutter = 256, SwitchTab = 512, CycleCamera = 1024, ReleaseCamera = 2048, HideSelfWeapon = 4096, HidePartnerWeapon = 8192,
               Collapse = 0x4000, PoseNext = 0x8000, PosePrevious = 0x10000, CameraNext = 0x20000, CameraPrevious = 0x40000,
-              Lighting = 0x80000, LightingLock = 0x100000, Panel = 0x200000, CameraSave = 0x400000 };
+              Lighting = 0x80000, LightingLock = 0x100000, Panel = 0x200000, CameraSave = 0x400000, HideLight = 0x800000 };
 // Actions the panel carries out itself (with the panel open or closed), from keys or the pad.
 constexpr unsigned panelShortcuts = Shutter | SwitchTab | Collapse | PoseNext | PosePrevious | CameraNext | CameraPrevious |
                                     Lighting | LightingLock | Panel | CameraSave;
@@ -32,7 +32,7 @@ struct State {
     photo::Pose pose;
     const void *camera;
     bool selfHidden, partnerHidden, partnerAvailable;
-    bool selfWeaponHidden, partnerWeaponHidden;
+    bool selfWeaponHidden, partnerWeaponHidden, lightHidden;
     // Cutscene player: the running scheduler cutscene (length 0 when none can be played).
     float cutsceneFrame = 0, cutsceneSpeed = 1;
     unsigned cutsceneLength = 0;
@@ -142,6 +142,8 @@ bool still_capture();
 bool hold_capture_pose();
 bool capture_screen_active();
 void invalidate_capture();
+// The start of a game frame, on the game thread: a fast lens photo moves to its next sample.
+void game_frame();
 void jitter_projection(const void *camera, float *matrix, uintptr_t caller);
 bool capture_skips_motion_blur();
 

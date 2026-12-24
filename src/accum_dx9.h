@@ -4,10 +4,10 @@
 // Lens samples are summed on the GPU in linear light (a ping-pong pair of float targets), so a
 // depth of field photo reads the back buffer once per tile instead of once per sample.
 namespace photo {
-// Per-sample weights of a lens sample: the colour fringe tint (RGB) and, for the swirl, the lens position on the
+// Per-sample weights of a lens sample: the colour fringe and, for the swirl, the lens position on the
 // opening (radius 1, y up) the pixels accept or not, with the tile's window in the whole picture and its aspect.
 struct LensWeights {
-    float tint[3] = {1, 1, 1};
+    float fringeSide = 0, fringeLimit = 1; // 1 green edges, -1 magenta, 0 none; the rim up to which every channel counts
     float lensX = 0, lensY = 0, swirl = 0;
     float reach = 1; // the swirl's widened opening (swirl_reach)
     float highlight = 0; // highlight_strength: expand before the sum, compress the average

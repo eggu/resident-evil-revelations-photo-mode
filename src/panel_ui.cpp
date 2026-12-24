@@ -594,6 +594,7 @@ void draw_scene_tab(State state) {
                         &state.partnerHidden, true)) request(HidePartner);
     if (checkbox_inline(T("Hide partner weapon", "파트너 무기 숨기기"), &state.partnerWeaponHidden, false)) request(HidePartnerWeapon);
     ImGui::EndDisabled();
+    if (checkbox_inline(T("Turn off character light", "캐릭터 조명 끄기"), &state.lightHidden, true)) request(HideLight);
     ImGui::EndDisabled();
     if (!hideAvailable && state.cameraReason == photo::Unavailable::None)
         ImGui::TextWrapped("%s", T("Enable a camera mode, freeze the world, or turn off Show HUD.",
@@ -951,6 +952,20 @@ void draw_output_section(State state, int &result) {
         captureSettings.grid = quality <= 1 ? 1 : unsigned(quality);
         result = 0;
     }
+    const char *lensModes[] = {T("Fast", "빠르게"), T("Tiles", "타일")};
+    if (radio_row(T("Depth of field shot", "심도 촬영 방식"), captureSettings.lensMode, lensModes, int(std::size(lensModes)))) result = 0;
+    ImGui::SetItemTooltip("%s", T("Lens-sample photos. Fast: one frame per sample, and 2x downsample without tiles. Tiles: slower, four frames per sample.",
+                                  "렌즈 샘플 사진에 적용됩니다. 빠르게: 샘플당 한 프레임, 2x 다운샘플은 타일 없이. 타일: 샘플당 네 프레임으로 느림."));
+    const char *lensQualities[] = {T("Fast", "빠름"), T("High", "고품질")};
+    int lensQuality = captureSettings.lensHighQuality;
+    if (radio_row(T("Shot quality", "촬영 품질"), lensQuality, lensQualities, int(std::size(lensQualities)))) {
+        captureSettings.lensHighQuality = lensQuality == 1;
+        result = 0;
+    }
+    ImGui::SetItemTooltip("%s", T("Depth of field photos. High: more lens samples for a large blur, so big bokeh has no dots. It takes several times longer "
+                                  "there; a small blur takes the same time.",
+                                  "심도 사진에 적용됩니다. 고품질: 흐림이 크면 렌즈 샘플을 늘려 큰 보케의 점무늬를 없앱니다. 이때 몇 배 오래 걸리고, "
+                                  "흐림이 작으면 시간이 같습니다."));
     const char *sampleLabels[] = {"1", "4", "8"};
     int sample = captureSettings.samples == 1 ? 0 : captureSettings.samples == 4 ? 1 : 2;
     if (radio_row(T("Samples per tile", "타일당 샘플"), sample, sampleLabels, int(std::size(sampleLabels)))) {
@@ -959,6 +974,7 @@ void draw_output_section(State state, int &result) {
         result = 0;
     }
     draw_capture_estimate(state);
+#ifdef PHOTO_MODE_DEVELOPER
     if (ImGui::TreeNode(T("Advanced capture diagnostics###diagnostics", "고급 촬영 진단###diagnostics"))) {
         if (checkbox_inline(T("Diagnostic mode (slow)", "진단 모드(느림)"), &captureSettings.diagnostics, true)) result = 0;
         ImGui::SetItemTooltip("%s", T("Runs the seam lab and motion blur comparisons inside the photo.",
@@ -979,6 +995,7 @@ void draw_output_section(State state, int &result) {
             IM_COL32(82, 220, 255, 255));
         ImGui::TreePop();
     }
+#endif
 }
 
 // The shooting flow: scene, framing, camera, lens and focus, exposure, effects, presets, output.
@@ -1000,35 +1017,43 @@ void draw_capture_tab(State state, int &result) {
 // Estimated time of the next photo, from how the capture runs, corrected by the last measured capture.
 double capture_estimate_ms(const State &state) {
     if (!nativeWidth || !nativeHeight) return 0;
-    const unsigned scale = captureSettings.render_grid();
+    const bool fast = fast_lens_shot();
+    const auto settings = lens_shot_settings(current_dof_mode(state) == photo::DofMode::Aperture, fast);
+    const unsigned scale = settings.render_grid();
     const auto shot = photo_layout(nativeWidth, nativeHeight, scale);
     const bool aperture = current_dof_mode(state) == photo::DofMode::Aperture;
     photo::CapturePlan plan;
     plan.tiles = shot.count();
     plan.samples = aperture ? 1 : captureSettings.samples;
-    plan.lensSamples = aperture ? lens_plan(unsigned(nativeWidth * shot.magnification())).samples : 0;
+    plan.lensSamples = aperture ? shot_lens_samples(nativeWidth, shot, fast) : 0;
+    plan.lensFrames = fast ? 1 : 2 + kEngineSettle;
     plan.nativeMegapixels = nativeWidth * double(nativeHeight) / 1e6;
-    const unsigned outW = captureSettings.downsample ? shot.outW / 2 : shot.outW;
-    const unsigned outH = captureSettings.downsample ? shot.outH / 2 : shot.outH;
+    const unsigned outW = settings.downsample ? shot.outW / 2 : shot.outW;
+    const unsigned outH = settings.downsample ? shot.outH / 2 : shot.outH;
     plan.outputMegapixels = outW * double(outH) / 1e6;
     plan.hudLayer = !state.hudHidden;
     plan.diagnostics = captureSettings.diagnostics;
     return photo::calibrated_estimate(photo::estimate_capture_ms(plan, frameMs), lastEstimateMs, lastActualMs);
 }
 
+// The time the shutter takes now: the photo being taken, or the next one.
+double photo_time_ms(const State &state) {
+    if (hudDelay || currentShot == Shot::Png || currentShot == Shot::Quality) return captureEstimateMs;
+    return capture_estimate_ms(state);
+}
+
 // Output size, time and render count of the next photo (only the photo frame is rendered).
 void draw_capture_estimate(const State &state) {
     if (!nativeWidth || !nativeHeight) return;
-    const unsigned scale = captureSettings.render_grid();
-    const auto shot = photo_layout(nativeWidth, nativeHeight, scale);
-    const unsigned outW = captureSettings.downsample ? shot.outW / 2 : shot.outW;
-    const unsigned outH = captureSettings.downsample ? shot.outH / 2 : shot.outH;
     const bool aperture = current_dof_mode(state) == photo::DofMode::Aperture;
-    const unsigned lensSamples = aperture ? lens_plan(unsigned(nativeWidth * shot.magnification())).samples : 0;
+    const bool fast = fast_lens_shot();
+    const auto settings = lens_shot_settings(aperture, fast);
+    const auto shot = photo_layout(nativeWidth, nativeHeight, settings.render_grid());
+    const unsigned outW = settings.downsample ? shot.outW / 2 : shot.outW;
+    const unsigned outH = settings.downsample ? shot.outH / 2 : shot.outH;
+    const unsigned lensSamples = aperture ? shot_lens_samples(nativeWidth, shot, fast) : 0;
     const unsigned renders = shot.count() * (aperture ? lensSamples : captureSettings.samples);
-    const bool shooting = hudDelay || currentShot == Shot::Png || currentShot == Shot::Quality;
-    const double estimate = shooting ? captureEstimateMs : capture_estimate_ms(state);
-    ImGui::Text(T("%u × %u px · Approximately %.0f s", "%u × %u px · 약 %.0f초"), outW, outH, std::ceil(estimate / 1000));
+    ImGui::Text(T("%u × %u px · Approximately %.0f s", "%u × %u px · 약 %.0f초"), outW, outH, std::ceil(photo_time_ms(state) / 1000));
     if (lastActualMs > 0)
         ImGui::TextDisabled(T("Last photo: estimated %.0f s, took %.1f s", "직전 촬영: 예상 %.0f초, 실제 %.1f초"),
                             std::ceil(lastEstimateMs / 1000), lastActualMs / 1000);
@@ -1051,12 +1076,19 @@ void draw_shutter(const State &state) {
     if (!quick && (!state.frozen || !state.camera))
         ImGui::TextWrapped("%s", T("Freeze the world and enable free or fixed camera.", "월드를 정지하고 자유 또는 고정 카메라를 켜세요."));
     ImGui::BeginDisabled(state.cameraReason != photo::Unavailable::None || tooLarge || (!quick && (!state.frozen || !state.camera)));
-    const auto shutter = keyed(T("Take photo", "촬영"), captureKey, "shutter");
     const float buttonHeight = ImGui::GetFrameHeight() * 1.55f;
     const auto preview = keyed(T("Preview", "미리보기"), previewKey, "preview");
     const char *previewLabel = preview.text;
     const float previewWidth = ImGui::CalcTextSize(previewLabel, nullptr, true).x + ImGui::GetStyle().FramePadding.x * 2;
     const float shutterWidth = ImGui::GetContentRegionAvail().x - previewWidth - ImGui::GetStyle().ItemSpacing.x;
+    auto shutter = keyed(T("Take photo", "촬영"), captureKey, "shutter");
+    if (const double ms = photo_time_ms(state); ms > 0) {
+        char timed[64];
+        snprintf(timed, sizeof timed, T("Take photo · ~%.0f s", "촬영 · 약 %.0f초"), std::ceil(ms / 1000));
+        const auto label = keyed(timed, captureKey, "shutter");
+        // A narrow window keeps the plain label.
+        if (ImGui::CalcTextSize(label.text, nullptr, true).x + ImGui::GetStyle().FramePadding.x * 2 <= shutterWidth) shutter = label;
+    }
     if (ImGui::Button(shutter.text, ImVec2(shutterWidth, buttonHeight))) request_photo(state);
     ImGui::EndDisabled();
     ImGui::SameLine();
@@ -1436,7 +1468,7 @@ void draw_status_text(const char *text) {
 // changed for a second (each write rewrites the whole INI, so not on every slider step). DOF on/off is not kept.
 bool same_capture(const photo::TileSettings &a, const photo::TileSettings &b) {
     return a.grid == b.grid && a.samples == b.samples && a.downsample == b.downsample && a.rawTiles == b.rawTiles &&
-           a.diagnostics == b.diagnostics && a.regionX == b.regionX && a.regionY == b.regionY &&
+           a.diagnostics == b.diagnostics && a.lensMode == b.lensMode && a.lensHighQuality == b.lensHighQuality && a.regionX == b.regionX && a.regionY == b.regionY &&
            a.regionWidth == b.regionWidth && a.regionHeight == b.regionHeight;
 }
 bool same_dof(const photo::DofSettings &a, const photo::DofSettings &b) {

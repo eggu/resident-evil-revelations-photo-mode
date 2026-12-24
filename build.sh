@@ -29,7 +29,7 @@ for source in $mini/src/buffer.c $mini/src/hook.c $mini/src/trampoline.c $mini/s
     objects="$objects $object"
 done
 # shellcheck disable=SC2086
-i686-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra -mstackrealign -msse2 -mfpmath=sse \
+i686-w64-mingw32-g++ "$@" -std=c++17 -O2 -Wall -Wextra -mstackrealign -msse2 -mfpmath=sse \
     -shared -static -s -Wl,--no-insert-timestamp -ffile-prefix-map="$PWD"=. \
     -I$imgui -I$imgui/backends -I$mini/include -Ibuild \
     -o dist/RERev.PhotoMode.asi src/main.cpp src/game.cpp src/engine.cpp src/panel.cpp src/panel_ui.cpp src/panel_capture.cpp \

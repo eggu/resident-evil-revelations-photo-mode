@@ -35,7 +35,9 @@ Basic shooting:
 3. On the **Shoot** tab, choose the frame and composition guides, character hiding and position, depth of field, colour grading and output size.
 4. Press **V** (or the **Take photo** button) to save a photo. Hold **B** to hide the panel and guides and preview the shot.
 
-Photos are saved as PNG files in `Pictures\RE Revelations Photo Mode`. **Open photo folder** under the shutter opens it.
+The button shows the estimated time.
+
+Photos are saved as PNG files in `Pictures\RE Revelations Photo Mode`. They carry camera data that photo viewers show (aperture, focal length, focus distance, lens and exposure); the shutter speed and ISO are estimates from the picture's brightness. **Open photo folder** under the shutter opens it.
 
 Other keys:
 
@@ -53,8 +55,9 @@ An Xbox (XInput) controller uses the buttons alone in the free camera and Back +
 
 - **Camera**: free camera, fixed camera, field of view, saved cameras
 - **Composition**: aspect frames, grid, golden ratio, centre cross and horizon level guides
-- **Characters**: hide my character, the partner and each one's weapon; move and turn a character while the world is frozen (unfreezing puts it back)
-- **Depth of field**: auto, the game engine's DOF (real time), or lens samples (several renders combined, with circle, bubble, blades, cat eye, star, heart and other bokeh shapes). Manual focus, focus on a clicked point or the frame centre, and Lock-On tracking of a character
+- **World freeze**: enemies, characters, effects, flickering lights and moving clouds stop
+- **Characters**: hide my character, the partner and each one's weapon; turn off the light that follows characters; move and turn a character while the world is frozen (unfreezing puts it back)
+- **Depth of field**: auto, the game engine's DOF (real time), or lens samples (several renders combined, with circle, bubble, blades, cat eye, star, heart and other bokeh shapes). **Shot quality → High** removes the dots in large bokeh and takes longer. Manual focus, focus on a clicked point or the frame centre, and Lock-On tracking of a character
 - **Colour grading**: contrast, highlights, blacks, colour filter, black and white, film grain, bloom, halation and more, with built-in and user presets
 - **Output**: tiled photos several times the screen resolution, sample accumulation, downscaled saving and a shutter sound
 

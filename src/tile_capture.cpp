@@ -391,7 +391,7 @@ void TileCapture::encode(const std::wstring &folder) {
             for (unsigned i = 0; i < count; ++i) tables[i] = gain_tables(gains[i]);
             corrected = true;
             if (!acceptable && retryOnSeam.load()) {
-                panel::log_line("Tile seam rejected: running the seam lab in this capture");
+                panel::log_line("Tile seam rejected: rendering the tiles again");
                 fallback.store(TileFallback::Overlap);
                 result.store(E_PENDING);
                 return;

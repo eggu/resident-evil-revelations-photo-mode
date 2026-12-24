@@ -26,7 +26,7 @@
 #include "panel_internal.h"
 #include "perf.h"
 
-extern const char *const kVersion = "1.0.1";
+extern const char *const kVersion = "1.1.0";
 static char iniPath[MAX_PATH], logPath[MAX_PATH];
 static std::atomic<bool> verboseLog{};
 
@@ -102,6 +102,7 @@ static void load_settings() {
     const float minFov = read_setting("MinFOV", settings.minFov, 5, 150), maxFov = read_setting("MaxFOV", settings.maxFov, 5, 150);
     if (minFov < maxFov) settings.minFov = minFov, settings.maxFov = maxFov;
     showFrozenHud = GetPrivateProfileIntA("UI", "ShowHUD", 0, iniPath) != 0;
+#ifdef PHOTO_MODE_DEVELOPER
     verboseLog.store(GetPrivateProfileIntA("Debug", "VerboseLog", 0, iniPath) != 0);
     // [Debug] PerfLog=1: "perf" and "perf_state" lines every 10 s (perf.h).
     perf::enabled = GetPrivateProfileIntA("Debug", "PerfLog", 0, iniPath) != 0;
@@ -111,6 +112,7 @@ static void load_settings() {
                                reinterpret_cast<LPCSTR>(&perf::moduleBase), &self))
             perf::moduleBase = uintptr_t(self);
     }
+#endif
 }
 static photo::TileSettings read_capture_settings() {
     photo::TileSettings s;
@@ -118,8 +120,12 @@ static photo::TileSettings read_capture_settings() {
     s.samples = unsigned(read_int("Capture", "Samples", int(s.samples), 1, 8));
     if (s.samples != 1 && s.samples != 4 && s.samples != 8) s.samples = 1;
     s.downsample = read_int("Capture", "Downsample", 0, 0, 1) != 0;
+#ifdef PHOTO_MODE_DEVELOPER
     s.rawTiles = read_int("Capture", "RawTiles", 0, 0, 1) != 0;
     s.diagnostics = read_int("Capture", "Diagnostics", 0, 0, 1) != 0;
+#endif
+    s.lensMode = read_int("Capture", "LensMode", 0, 0, 2) == photo::TileSettings::Tiles ? photo::TileSettings::Tiles : photo::TileSettings::Fast;
+    s.lensHighQuality = read_int("Capture", "LensHighQuality", 0, 0, 1) != 0;
     s.regionX = read_setting("RegionX", s.regionX, 0, 1, "Capture");
     s.regionY = read_setting("RegionY", s.regionY, 0, 1, "Capture");
     s.regionWidth = read_setting("RegionWidth", s.regionWidth, 0.05f, 1, "Capture");
@@ -343,7 +349,7 @@ static bool activeCamera, frozen;
 static photo::Pose currentGameplayPose{}, frozenGameplayPose{};
 static std::atomic<unsigned> panelActions{};
 static bool liveHudHidden;
-static std::atomic<bool> hudHidden{}, selfHidden{}, partnerHidden{}, selfWeaponHidden{}, partnerWeaponHidden{};
+static std::atomic<bool> hudHidden{}, selfHidden{}, partnerHidden{}, selfWeaponHidden{}, partnerWeaponHidden{}, lightHidden{};
 static SRWLOCK panelLock = SRWLOCK_INIT;
 static panel::State panelState{};
 static photo::Settings panelSettings;
@@ -368,7 +374,7 @@ static bool photo_feature_active() {
 }
 static void clear_character_hiding(const char *reason) {
     if (selfHidden.exchange(false) | partnerHidden.exchange(false) | selfWeaponHidden.exchange(false) |
-        partnerWeaponHidden.exchange(false))
+        partnerWeaponHidden.exchange(false) | lightHidden.exchange(false))
         log("Character visibility restored (%s)", reason);
 }
 
@@ -490,7 +496,7 @@ static void publish_hidden() {
     engine::set_hidden({selfHidden.load(), selfWeaponHidden.load(), partnerHidden.load(), partnerWeaponHidden.load(),
                         hudHidden.load() || panel::suppress_capture_hud(),
                         // No motion blur in any photo: the free / fixed camera or the frozen world, and every render of a capture.
-                        view.load() != photo::View::Native || frozen || panel::capture_skips_motion_blur()});
+                        view.load() != photo::View::Native || frozen || panel::capture_skips_motion_blur(), lightHidden.load()});
 }
 
 static void frame_update() {
@@ -516,7 +522,7 @@ static void frame_update() {
     const unsigned pad = poll_pad(gameplay && solo && (panel::camera_route(focus).pad || panel::capturing()));
     if (pad & panel::panelShortcuts) panel::shortcut(pad & panel::panelShortcuts);
     if (pad) panelActions.fetch_or(pad & ~panel::panelShortcuts);
-    constexpr unsigned visibilityActions = panel::HideSelf | panel::HidePartner | panel::HideSelfWeapon | panel::HidePartnerWeapon;
+    constexpr unsigned visibilityActions = panel::HideSelf | panel::HidePartner | panel::HideSelfWeapon | panel::HidePartnerWeapon | panel::HideLight;
     constexpr unsigned uiMask = panel::Freeze | panel::Hud | visibilityActions;
     const unsigned ui = panelActions.fetch_and(~uiMask);
     const bool shotReady = !panel::hold_capture_pose();
@@ -556,6 +562,7 @@ static void frame_update() {
         toggle(panel::HidePartner, engine::partner_available(), partnerHidden, "partner");
         toggle(panel::HideSelfWeapon, true, selfWeaponHidden, "self weapon");
         toggle(panel::HidePartnerWeapon, engine::partner_available(), partnerWeaponHidden, "partner weapon");
+        toggle(panel::HideLight, true, lightHidden, "camera-relative character light");
     }
     if (!controlsAvailable || !photo_feature_active()) clear_character_hiding(controlsAvailable ? "photo features off" : "gameplay ended");
     update_camera(gameplay, focus);
@@ -565,7 +572,7 @@ static void frame_update() {
                   activeCamera ? photo::zoom_ratio(camera.referenceFov, camera.fov) : 1.0f, view.load(), frozen, hudHidden.load(),
                   camera_reason(gameplay), freezeReason, activeCamera ? camera.pose() : currentGameplayPose,
                   activeCamera ? st.camera : nullptr, selfHidden.load(), partnerHidden.load(), engine::partner_available(),
-                  selfWeaponHidden.load(), partnerWeaponHidden.load()};
+                  selfWeaponHidden.load(), partnerWeaponHidden.load(), lightHidden.load()};
     ReleaseSRWLockExclusive(&panelLock);
 }
 
@@ -666,9 +673,10 @@ void save_panel_layout(const PanelLayout &layout) {
 }
 bool save_capture_settings(const photo::TileSettings &s) {
     const struct { const char *key; float value; } entries[] = {
-        {"Grid", float(s.grid)}, {"Samples", float(s.samples)}, {"Downsample", float(s.downsample)}, {"RawTiles", float(s.rawTiles)},
-        {"Diagnostics", float(s.diagnostics)}, {"RegionX", s.regionX}, {"RegionY", s.regionY}, {"RegionWidth", s.regionWidth},
-        {"RegionHeight", s.regionHeight},
+        {"Grid", float(s.grid)}, {"Samples", float(s.samples)}, {"Downsample", float(s.downsample)}, {"LensMode", float(s.lensMode)}, {"LensHighQuality", float(s.lensHighQuality)},
+#ifdef PHOTO_MODE_DEVELOPER
+        {"RawTiles", float(s.rawTiles)}, {"Diagnostics", float(s.diagnostics)},
+#endif
     };
     bool saved = true;
     for (const auto &entry : entries) {
@@ -1004,11 +1012,11 @@ static HRESULT WINAPI present(IDirect3DDevice9 *device, const RECT *src, const R
     return hr;
 }
 static bool install_present() {
-    const BYTE *base = (const BYTE *)GetModuleHandle(nullptr);
-    if (base != (const BYTE *)0x400000) return false;
-    const auto *pe = (const IMAGE_NT_HEADERS32 *)(base + ((const IMAGE_DOS_HEADER *)base)->e_lfanew);
-    if (pe->FileHeader.Machine != IMAGE_FILE_MACHINE_I386 || pe->FileHeader.TimeDateStamp != 0x65a78e7e ||
-        pe->OptionalHeader.SizeOfImage != 0xe1a000)
+    // Original call: mov eax,[esi+98h] | mov ecx,[eax]; mov edx,[ecx+44h] (the site) | push ebx x4; push eax; call edx.
+    // Another mod's jump replaces only the site, so the bytes around it identify the call on any build.
+    static const BYTE before[] = {0x8b, 0x86, 0x98, 0x00, 0x00, 0x00}, after[] = {0x53, 0x53, 0x53, 0x53, 0x50, 0xff, 0xd2};
+    if (!game::image_has(uintptr_t(kPresentSite) - sizeof before, sizeof before + 5 + sizeof after) ||
+        memcmp(kPresentSite - sizeof before, before, sizeof before) || memcmp(kPresentSite + 5, after, sizeof after))
         return false;
     static const BYTE original[] = {0x8b, 0x08, 0x8b, 0x51, 0x44};
     if (kPresentSite[0] == 0xba) memcpy(&innerNext, kPresentSite + 1, sizeof innerNext);
@@ -1047,7 +1055,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     char folder[MAX_PATH];
     GetPrivateProfileStringA("Capture", "Directory", "", folder, sizeof folder, iniPath);
     if (!MultiByteToWideChar(CP_UTF8, 0, folder, -1, captureFolder, MAX_PATH)) captureFolder[0] = 0;
-    if (!install_present()) return log("Unsupported build or Present site conflict; disabled"), TRUE;
+    if (!install_present()) return log("Present site differs (other game build or another mod patched it); disabled"), TRUE;
     log("Present hook ready");
     if (MH_Initialize() != MH_OK) return log("MinHook unavailable; engine features and input capture disabled"), TRUE;
     game::install();

@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include "MinHook.h"
+#include "clock_hold.h"
 #include "engine.h"
 #include "perf.h"
 #include "game.h"
@@ -49,7 +50,20 @@ template<class T> T at(const void *base, uintptr_t offset) {
     return value;
 }
 template<class T> T va(uintptr_t address) { return *(volatile T *)address; }
-bool bytes_match(uintptr_t address, const unsigned char *bytes, size_t count) { return !memcmp((const void *)address, bytes, count); }
+} // namespace
+bool image_has(uintptr_t address, size_t size) {
+    static const uintptr_t end = []() -> uintptr_t {
+        const auto *base = (const BYTE *)GetModuleHandle(nullptr);
+        if (base != (const BYTE *)0x400000) return uintptr_t(0);
+        const auto *pe = (const IMAGE_NT_HEADERS32 *)(base + ((const IMAGE_DOS_HEADER *)base)->e_lfanew);
+        return uintptr_t(base) + pe->OptionalHeader.SizeOfImage;
+    }();
+    return address >= 0x401000 && address + size >= address && address + size <= end;
+}
+namespace {
+bool bytes_match(uintptr_t address, const unsigned char *bytes, size_t count) {
+    return image_has(address, count) && !memcmp((const void *)address, bytes, count);
+}
 
 // ---- Shared state ----
 SRWLOCK lock = SRWLOCK_INIT;
@@ -63,7 +77,9 @@ std::atomic<void *> target{};
 std::atomic<bool> overrideOn{}, freezeWanted{}, frozenHeld{}, onlineNow{}, gameplayNow{};
 std::atomic<unsigned> ticks{}, viewHits{}, projHits{};
 std::atomic<const char *> cameraClass{""};
+SRWLOCK freezeLock = SRWLOCK_INIT; // savedPause, clockHold, frozenHeld and the pause byte
 BYTE savedPause;
+photo::ClockHold clockHold;
 bool cameraHooks, tickHook, renderHook;
 
 // ---- Getter hooks ----
@@ -102,7 +118,7 @@ template<unsigned I> float *__fastcall proj_hook(void *camera, void *, float *ou
 }
 template<unsigned I> bool hook_pair() {
     const GetterPair &g = kGetters[I];
-    if (at<uintptr_t>((const void *)g.vtable, 0x48) != g.view || at<uintptr_t>((const void *)g.vtable, 0x4c) != g.proj ||
+    if (!image_has(g.vtable + 0x48, 8) || at<uintptr_t>((const void *)g.vtable, 0x48) != g.view || at<uintptr_t>((const void *)g.vtable, 0x4c) != g.proj ||
         !bytes_match(g.view, g.viewBytes, 8) || !bytes_match(g.proj, g.projBytes, 8))
         return false;
     return MH_CreateHook((void *)g.view, (void *)view_hook<I>, (void **)&originalView[I]) == MH_OK &&
@@ -126,21 +142,27 @@ BYTE *viewport(void *cameras) {
 void apply_freeze(bool allowed) {
     BYTE *main = va<BYTE *>(kMain);
     if (!main) return;
+    AcquireSRWLockExclusive(&freezeLock);
     const bool want = freezeWanted.load() && allowed;
     if (want && !frozenHeld.load()) {
         savedPause = main[0x64];
         frozenHeld.store(true);
-        panel::log_line("World freeze on (engine pause byte)");
+        panel::log_line("World freeze on (engine pause byte and clock)");
     }
-    if (want && main[0x64] != 1) main[0x64] = 1;
-    if (!want && frozenHeld.exchange(false)) {
+    if (want) {
+        main[0x64] = 1;
+        clockHold.hold(main);
+    } else if (frozenHeld.exchange(false)) {
         main[0x64] = savedPause;
+        clockHold.release(main);
         panel::log_line(freezeWanted.load() ? "World freeze released: online or outside gameplay" : "World freeze off");
         if (!allowed) freezeWanted.store(false);
     }
+    ReleaseSRWLockExclusive(&freezeLock);
 }
 void __fastcall camera_tick(void *cameras, void *) {
     ++ticks;
+    panel::game_frame();
     BYTE *vp = viewport(cameras);
     void *camera = vp ? at<void *>(vp, 4) : nullptr;
     if (camera != target.load()) {
@@ -220,7 +242,7 @@ void install() {
     static const unsigned char tickBytes[] = {0x55, 0x8b, 0xec, 0x83, 0xe4, 0xf0, 0x81, 0xec, 0x04, 0x01, 0x00, 0x00};
     static const unsigned char lookAtBytes[] = {0x55, 0x8b, 0xec, 0x83, 0xe4, 0xf0, 0x83, 0xec, 0x40, 0x8b, 0x45, 0x08};
     static const unsigned char renderBytes[] = {0x8b, 0x01, 0xff, 0x60, 0x2c, 0xcc};
-    tickHook = at<uintptr_t>((const void *)kCameraVtable, 6 * 4) == kCameraTick && bytes_match(kCameraTick, tickBytes, sizeof tickBytes) &&
+    tickHook = image_has(kCameraVtable + 6 * 4, 4) && at<uintptr_t>((const void *)kCameraVtable, 6 * 4) == kCameraTick && bytes_match(kCameraTick, tickBytes, sizeof tickBytes) &&
                MH_CreateHook((void *)kCameraTick, (void *)camera_tick, (void **)&originalTick) == MH_OK &&
                MH_QueueEnableHook((void *)kCameraTick) == MH_OK;
     // The photo camera needs the tick (target camera) and the game's look-at.
@@ -243,10 +265,14 @@ void request_freeze(bool on) {
     freezeWanted.store(on && tickHook);
     // Release at once from any thread, in case the camera tick does not run while the engine is paused.
     BYTE *main = va<BYTE *>(kMain);
-    if (!on && main && frozenHeld.exchange(false)) {
+    if (on || !main) return;
+    AcquireSRWLockExclusive(&freezeLock);
+    if (frozenHeld.exchange(false)) {
         main[0x64] = savedPause;
+        clockHold.release(main);
         panel::log_line("World freeze off");
     }
+    ReleaseSRWLockExclusive(&freezeLock);
 }
 
 bool game_pose(photo::Pose &out) {

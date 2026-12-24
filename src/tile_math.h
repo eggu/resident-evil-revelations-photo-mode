@@ -13,9 +13,26 @@ constexpr int maxGuard = 48;
 struct TileSettings {
     unsigned grid = 2;
     unsigned samples = 1;
-    bool downsample = false, rawTiles = false;
+    bool downsample = false;
     float regionX = .53f, regionY = .52f, regionWidth = .42f, regionHeight = .92f;
-    bool diagnostics = false; // seam lab and motion blur probes inside the capture (slow)
+    // Developer builds only: seam lab and motion blur probes inside the capture (slow), and the tiles as PNG files.
+#ifdef PHOTO_MODE_DEVELOPER
+    bool diagnostics = false, rawTiles = false;
+#else
+    static constexpr bool diagnostics = false, rawTiles = false;
+#endif
+    // Depth of field photos: Fast renders one lens sample per frame and a 2x downsample without tiles; Tiles is the slower
+    // reference.
+    enum LensMode { Fast, Tiles };
+    int lensMode = Fast;
+    bool lensHighQuality = false; // more lens samples for large blurs
+    // The lens samples already move inside a pixel, so their average is antialiased at the size a downsample ends at.
+    bool lens_replaces_downsample() const { return downsample && !diagnostics; }
+    TileSettings fast_lens() const {
+        auto s = *this;
+        if (lens_replaces_downsample()) s.downsample = false, s.grid = 1;
+        return s;
+    }
     unsigned render_grid() const { return downsample ? 2 : grid; }
     bool character_region(float x, float y) const {
         return std::abs(x - regionX) <= regionWidth * .5f && std::abs(y - regionY) <= regionHeight * .5f;
